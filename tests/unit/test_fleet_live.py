@@ -258,6 +258,17 @@ async def test_feeds_stop_after_the_last_viewer_leaves(
         await hub.close()
 
 
+def test_roster_carries_each_sensors_location(tmp_path: Path) -> None:
+    reg, hub = make_hub(tmp_path, FakeSensors())
+    reg.add("a", "10.0.0.1", 80, source="manual")
+    reg.add("b", "10.0.0.2", 80, source="manual")
+    hub.sensors.status("a").identity = {"latitude": 40.8172, "longitude": -121.469}
+    roster = {s["id"]: s for s in hub.roster()["sensors"]}
+    assert (roster["a"]["latitude"], roster["a"]["longitude"]) == (40.8172, -121.469)
+    # Not yet polled, or no location set: the map leaves it out.
+    assert roster["b"]["latitude"] is None and roster["b"]["longitude"] is None
+
+
 async def test_hidden_sensor_is_dropped_from_roster_and_feeds(tmp_path: Path) -> None:
     fake = FakeSensors()
     reg, hub = make_hub(tmp_path, fake)

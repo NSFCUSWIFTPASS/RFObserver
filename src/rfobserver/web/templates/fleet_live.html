@@ -1,10 +1,19 @@
 {% extends "fleet_base.html" %}
 {% block title %}Live - RFObs Fleet{% endblock %}
 {% block content %}
+<link rel="stylesheet" href="/static/vendor/leaflet-1.9.4.css">
 <script src="/static/shared-charts.js"></script>
 
 <div class="fleet-live-layout">
     <div class="fleet-live-side">
+        <div class="card fleet-live-map fleet-live-chart">
+            <div class="card-header">
+                <span>Sites</span>
+            </div>
+            <div class="card-body">
+                <div id="fleet-live-map" class="fleet-live-map-view"></div>
+            </div>
+        </div>
         <div class="card fleet-live-power fleet-live-chart">
             <div class="card-header">
                 <span id="fleet-live-power-title">Power</span>
@@ -61,6 +70,7 @@
     </p>
 </div>
 
+<script src="/static/vendor/leaflet-1.9.4.min.js"></script>
 <script src="/static/plot-style.js"></script>
 <script src="/static/fleet-live.js"></script>
 {% endblock %}

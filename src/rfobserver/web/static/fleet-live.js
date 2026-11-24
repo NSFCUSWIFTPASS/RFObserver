@@ -35,6 +35,7 @@
     const WS_SILENT_MS = 6000; // the fleet ticks every second
     const HIDDEN_KEY = "rfobs.fleet.live.hidden";
     const HIGHRES_KEY = "rfobs.fleet.live.highres";
+    const MAP_LAYER_KEY = "rfobs.fleet.live.maplayer";
     const BURSTS_KEY = "rfobs.fleet.live.bursts";
     const BG = "#1a1a2e";
     // Timeline (see the header). High Res rows are ROW_MS_HIGHRES apart;
@@ -158,7 +159,9 @@
             late: [], // [arrival, capture-to-arrival ms]
             spacing: null, // ms between frames, for sensors without dur_ms
         };
-        new ResizeObserver(function () { sizeTile(tile); }).observe(tile.psd);
+        const resized = new ResizeObserver(function () { sizeTile(tile); });
+        resized.observe(tile.psd);
+        resized.observe(tile.wf);
         const hold = el.querySelector(".fleet-tile-wf-hold");
         hold.addEventListener("mousemove", function (e) { burstTip(tile, hold, e); });
         hold.addEventListener("mouseleave", function () { tile.tip.style.display = "none"; });
@@ -561,7 +564,85 @@
         }
         empty.style.display = roster.length ? "none" : "";
         renderLegend();
+        updateMap();
         powerDirty = true;
+    }
+
+    // --- map ---
+
+    // Each sensor at the location it reports (/api/identity), in its colour,
+    // over a base layer the user picks (remembered per browser): Esri
+    // satellite imagery by default, the OpenStreetMap map, or OpenTopoMap
+    // terrain. The view fits the sensors when the set of
+    // placed sensors changes or the map is resized, and is the user's to pan
+    // and zoom otherwise.
+    const mapEl = document.getElementById("fleet-live-map");
+    const markers = new Map(); // id -> circle marker
+    let map = null;
+    let mapFit = "";
+    let mapBounds = null;
+    const MAP_FIT = { padding: [40, 40], maxZoom: 16 };
+
+    function fitMap() {
+        if (mapBounds) map.fitBounds(mapBounds, MAP_FIT);
+    }
+
+    function updateMap() {
+        if (!mapEl || !window.L) return;
+        if (!map) {
+            map = L.map(mapEl, { zoomSnap: 0.25 });
+            const osm = '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors';
+            const layers = {
+                Map: L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+                    maxZoom: 19,
+                    className: "fleet-map-osm",
+                    attribution: osm,
+                }),
+                Topo: L.tileLayer("https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png", {
+                    maxZoom: 17,
+                    attribution: osm + ', SRTM | &copy; <a href="https://opentopomap.org" target="_blank" rel="noopener">OpenTopoMap</a> (CC-BY-SA)',
+                }),
+                Satellite: L.tileLayer("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}", {
+                    maxZoom: 19,
+                    attribution: "Tiles &copy; Esri, Maxar, Earthstar Geographics and the GIS User Community",
+                }),
+            };
+            let pick = "Satellite";
+            try { pick = localStorage.getItem(MAP_LAYER_KEY) || pick; } catch (_) {}
+            (layers[pick] || layers.Satellite).addTo(map);
+            L.control.layers(layers, null, { position: "topright" }).addTo(map);
+            map.on("baselayerchange", function (e) {
+                try { localStorage.setItem(MAP_LAYER_KEY, e.name); } catch (_) {}
+            });
+            map.setView([0, 0], 1);
+            new ResizeObserver(function () { map.invalidateSize(); fitMap(); }).observe(mapEl);
+        }
+        const placed = roster.filter(function (s) {
+            return typeof s.latitude === "number" && typeof s.longitude === "number";
+        });
+        const keep = new Set(placed.map(function (s) { return s.id; }));
+        for (const [id, mk] of markers) {
+            if (!keep.has(id)) { mk.remove(); markers.delete(id); }
+        }
+        for (const s of placed) {
+            const at = [s.latitude, s.longitude];
+            let mk = markers.get(s.id);
+            if (!mk) {
+                mk = L.circleMarker(at, { radius: 7, weight: 2, color: "#ffffff", fillOpacity: 1 })
+                    .bindTooltip("", { permanent: true, direction: "right", offset: [8, 0], className: "fleet-map-label" })
+                    .addTo(map);
+                markers.set(s.id, mk);
+            }
+            mk.setLatLng(at);
+            mk.setStyle({ fillColor: s.colour });
+            mk.setTooltipContent(esc(s.label));
+        }
+        const sig = placed.map(function (s) { return s.id + "@" + s.latitude + "," + s.longitude; }).join(";");
+        if (sig !== mapFit && placed.length) {
+            mapFit = sig;
+            mapBounds = L.latLngBounds(placed.map(function (s) { return [s.latitude, s.longitude]; }));
+            fitMap();
+        }
     }
 
     // --- shared plots (power, kurtosis) ---

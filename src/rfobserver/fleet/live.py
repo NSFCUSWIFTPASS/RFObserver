@@ -348,6 +348,8 @@ class LiveHub:
                     "base_url": s.base_url,
                     "center_freq_hz": ident.get("center_freq_hz"),
                     "sample_rate_hz": ident.get("sample_rate_hz"),
+                    "latitude": ident.get("latitude"),
+                    "longitude": ident.get("longitude"),
                 }
             )
         return {"type": "sensors", "sensors": out}

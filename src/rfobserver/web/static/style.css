@@ -910,12 +910,15 @@ body {
     margin-top: 1px;
 }
 
+/* As tall as the list at most, so the two cards end level; the rest of
+   the details scroll. */
 .captures-detail {
     background: var(--card-bg);
     border-radius: var(--radius);
     box-shadow: var(--shadow);
     padding: 16px;
     overflow-y: auto;
+    max-height: 600px;
 }
 
 .detail-header {
@@ -2810,8 +2813,9 @@ body {
     opacity: 0.55;
 }
 
-/* Fleet Detections */
-.content:has(.fleet-det-page) {
+/* Fleet Detections, and Captures (sensor and fleet) at the same width */
+.content:has(.fleet-det-page),
+.content:has(#schedule-card) {
     max-width: 1400px;
 }
 

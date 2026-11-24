@@ -2467,14 +2467,17 @@ body {
     max-width: none;
 }
 
-/* Three equal columns. The power and kurtosis plots stack in the first,
-   down three tile rows; the sensor tiles fill the other two, row by row,
-   in roster order, and carry on under the plots past six. */
+/* Three equal columns. The map, power and kurtosis plots stack in the
+   first, one per tile row; the sensor tiles fill the other two, row by row,
+   in roster order, and carry on under the plots past six. Three rows fill
+   the window: its height less the nav bar (48), footer (56), the content's
+   padding (32) and the two row gaps (32). */
 .fleet-live-layout {
+    --fleet-row: max(260px, calc((100vh - 168px) / 3));
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-auto-rows: var(--fleet-row);
     gap: 16px;
-    align-items: start;
 }
 
 .fleet-live-grid {
@@ -2484,14 +2487,11 @@ body {
 .fleet-live-side {
     grid-column: 1;
     grid-row: 1 / span 3;
-    align-self: stretch;
     display: flex;
     flex-direction: column;
     gap: 16px;
     min-width: 0;
-    /* Tile rows not yet filled have no height: keep the plots readable
-       with only a sensor or two. */
-    min-height: 720px;
+    min-height: 0;
 }
 
 .fleet-live-chart {
@@ -2508,20 +2508,65 @@ body {
     min-height: 0;
 }
 
+.fleet-live-map .card-body {
+    padding: 0;
+}
+
+.fleet-live-map-view {
+    flex: 1;
+    min-height: 0;
+    background: var(--card-bg);
+    font: inherit;
+    font-size: 12px;
+}
+
+/* OpenStreetMap's tiles are light; in dark mode they are inverted, with the
+   hues turned back, so land and water keep their colours. The terrain and
+   satellite layers are left as they are. */
+:root[data-theme="dark"] .fleet-live-map-view .fleet-map-osm {
+    filter: invert(1) hue-rotate(180deg) brightness(0.95) contrast(0.9);
+}
+
+@media (prefers-color-scheme: dark) {
+    :root[data-theme="auto"] .fleet-live-map-view .fleet-map-osm {
+        filter: invert(1) hue-rotate(180deg) brightness(0.95) contrast(0.9);
+    }
+}
+
+.fleet-live-map-view .leaflet-control-attribution {
+    font-size: 10px;
+}
+
+.fleet-live-map-view .fleet-map-label {
+    padding: 2px 6px;
+    border: none;
+    border-radius: 6px;
+    background: var(--card-bg);
+    color: var(--text-primary);
+    font-size: 11px;
+    font-weight: 600;
+    box-shadow: var(--shadow);
+}
+
+.fleet-live-map-view .fleet-map-label::before {
+    display: none;
+}
+
 .fleet-live-empty {
     grid-column: 2 / span 2;
 }
 
+/* Two columns: the map and plots side by side across the top. */
 @media (max-width: 1200px) {
     .fleet-live-layout {
         grid-template-columns: repeat(2, minmax(0, 1fr));
+        --fleet-row: 340px;
     }
 
     .fleet-live-side {
         grid-column: 1 / -1;
         grid-row: auto;
         flex-direction: row;
-        min-height: 0;
     }
 
     .fleet-live-empty {
@@ -2535,6 +2580,7 @@ body {
     }
 
     .fleet-live-side {
+        grid-row: span 3;
         flex-direction: column;
     }
 }
@@ -2552,7 +2598,7 @@ body {
 .fleet-live-chart-hold {
     position: relative;
     flex: 1;
-    min-height: 220px;
+    min-height: 120px;
 }
 
 .fleet-live-chart-canvas {
@@ -2591,8 +2637,20 @@ body {
     color: var(--text-secondary);
 }
 
+/* A tile fills its grid cell: the spectrum and waterfall share the height
+   the header and info line leave. */
 .fleet-tile {
     min-width: 0;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.fleet-tile-body {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
 }
 
 .fleet-tile-head {
@@ -2658,8 +2716,12 @@ body {
 .fleet-tile-body canvas {
     display: block;
     width: 100%;
-    height: 140px;
     background: #1a1a2e;
+}
+
+.fleet-tile-body canvas.fleet-tile-psd {
+    flex: 1 1 0;
+    min-height: 0;
 }
 
 .fleet-tile-psd {
@@ -2668,6 +2730,14 @@ body {
 
 .fleet-tile-wf-hold {
     position: relative;
+    flex: 1 1 0;
+    min-height: 0;
+}
+
+.fleet-tile-body canvas.fleet-tile-wf {
+    position: absolute;
+    inset: 0;
+    height: 100%;
 }
 
 .fleet-tile-body canvas.fleet-tile-overlay {

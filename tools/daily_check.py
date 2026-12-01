@@ -21,12 +21,21 @@ back what each sensor detected and score it.
 Needs only the Python standard library. ssm-tx runs over ssh on --tx-host
 (key login), or locally without it.
 
+ssm-tx runs standalone (--no-zms), unless --grant-id names an OpenZMS grant the
+caller holds: then it stays under the grant's power limit and stops if the grant
+is revoked. --sim runs ssm-tx without the radio and schedules and checks no
+sensors. The last line printed is DAILY_CHECK_RESULT and a JSON summary.
+
 usage (the lab: fleet and sensor on .177, ssm-tx on nano-super):
   python3 tools/daily_check.py --fleet http://192.168.97.177:8888 \\
       --tx-host ocollaco@192.168.97.153 --ssm-tx '~/GitHub/ssm-tx/.venv/bin/ssm-tx' \\
       --sequence tone_steps_sequence.json --tone-offset-db -14 --ssm-gains 45 30
 
   --sensor http://192.168.97.177 in place of --fleet talks to the sensor itself.
+
+usage (on an SSM, under a grant ssm-daily-check holds):
+  python3 daily_check.py --fleet http://<fleet> --ssm-tx /opt/ssm-tx/venv/bin/ssm-tx \\
+      --sequence tone_steps_sequence.json --grant-id <grant id>
 """
 
 from __future__ import annotations
@@ -54,6 +63,8 @@ SSM_BAND = (902.6e6, 927.2e6)
 HOP_FREQ_TOL_HZ = 150e3
 HOP_TIME_TOL_S = 1.5
 TONE_FREQS = (914.85e6, 915.10e6)
+# Starts the last line printed, the JSON summary a caller reads.
+RESULT_PREFIX = "DAILY_CHECK_RESULT "
 
 
 def log(msg: str) -> None:
@@ -259,10 +270,13 @@ def _sensor_info(
 class Tx:
     """Runs commands on the TX host (ssh) or here."""
 
-    def __init__(self, host: str | None, ssm_tx: str, workdir: str) -> None:
+    def __init__(
+        self, host: str | None, ssm_tx: str, workdir: str, flags: str = "--no-zms"
+    ) -> None:
         self.host = host
         self.ssm_tx = ssm_tx
         self.dir = workdir
+        self.flags = flags  # ssm-tx's OpenZMS and sim flags, on every run
 
     def run(
         self, cmd: str, timeout: float, stdin: bytes | None = None
@@ -300,6 +314,13 @@ class Tx:
         proc.stdin.close()
         proc.wait(timeout=10)
         return best[1]
+
+
+def ssm_tx_flags(grant_id: str | None, sim: bool) -> str:
+    """Standalone (--no-zms), or under a grant the caller holds and releases.
+    --stop-on-revoke: exit if the grant is revoked, rather than request one."""
+    flags = f"--grant-id {shlex.quote(grant_id)} --stop-on-revoke" if grant_id else "--no-zms"
+    return f"{flags} --sim" if sim else flags
 
 
 def expand(path: str) -> str:
@@ -350,7 +371,7 @@ def ssm_log_times(text: str) -> list[tuple[float, str]]:
 def run_tones(tx: Tx, center: float, rate: float, t0: float, timeout: float) -> dict[str, Any]:
     start = datetime.fromtimestamp(t0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     cmd = (
-        f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {expand(tx.ssm_tx)} --no-zms "
+        f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {expand(tx.ssm_tx)} {tx.flags} "
         f"--iq-sequence tone_steps.json --center-freq {center:g} --sample-rate {rate:g} "
         f"--utc-start {start} > tones.log 2>&1; echo rc=$?; cat tones.log"
     )
@@ -370,7 +391,7 @@ def run_tones(tx: Tx, center: float, rate: float, t0: float, timeout: float) -> 
 def run_epoch(tx: Tx, gain: float, timeout: float) -> dict[str, Any]:
     power = gain + EIRP_AT_ZERO_GAIN
     cmd = (
-        f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {expand(tx.ssm_tx)} --no-zms "
+        f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {expand(tx.ssm_tx)} {tx.flags} "
         f"--config epoch_g{gain:g}.yaml --power {power:g} > epoch_g{gain:g}.out 2>&1; "
         f"echo rc=$?; cat epoch_g{gain:g}.log"
     )
@@ -598,6 +619,21 @@ def print_result(r: dict[str, Any]) -> None:
     )
 
 
+def print_summary(ok: bool, args: argparse.Namespace, **fields: Any) -> None:
+    """The last line: RESULT_PREFIX and the JSON a caller reads."""
+    summary = {"ok": ok, "sim": args.sim, "grant_id": args.grant_id, **fields}
+    print(RESULT_PREFIX + json.dumps(summary, default=str), flush=True)
+
+
+def sensor_summary(r: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "sensor": r["sensor"],
+        "ok": r["ok"],
+        "tone_steps": {f: t["steps_found"] for f, t in r["tones"]["freqs"].items()},
+        "ssm_hops": [[e["hops_decoded"], e["hops_sent"]] for e in r["ssm"]["epochs"]],
+    }
+
+
 # ---------------------------------------------------------------- main
 
 
@@ -624,6 +660,15 @@ def main() -> int:
     )
     p.add_argument(
         "--workdir", default="~/daily-check", help="run folder on the TX host (a subfolder per run)"
+    )
+    p.add_argument(
+        "--grant-id",
+        help="OpenZMS grant the caller holds: ssm-tx runs under it (default: --no-zms)",
+    )
+    p.add_argument(
+        "--sim",
+        action="store_true",
+        help="ssm-tx without the radio (ssm-tx --sim); schedule and check no sensors",
     )
     p.add_argument("--sequence", required=True, type=Path, help="tone step sequence JSON")
     p.add_argument(
@@ -708,7 +753,12 @@ def main() -> int:
         s.pop("_gain_db", None)
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    tx = Tx(args.tx_host, args.ssm_tx, f"{args.workdir.rstrip('/')}/{stamp}")
+    tx = Tx(
+        args.tx_host,
+        args.ssm_tx,
+        f"{args.workdir.rstrip('/')}/{stamp}",
+        ssm_tx_flags(args.grant_id, args.sim),
+    )
     if tx.dir.startswith("~/"):
         tx.dir = tx.check("echo $HOME").strip() + tx.dir[1:]
 
@@ -734,6 +784,9 @@ def main() -> int:
     log(f"  TX host {args.tx_host or 'local'}: clock {tx_skew * 1000:+.0f} ms")
     if any(s["problems"] for s in sensors):
         log("refusing to run: fix the sensor problems above")
+        print_summary(
+            False, args, refused=[f"{s['id']}: {pr}" for s in sensors for pr in s["problems"]]
+        )
         return 2
     ids = [s["id"] for s in sensors]
 
@@ -748,33 +801,37 @@ def main() -> int:
         f"high sensitivity {iso(hs_start)} for {args.hs_seconds:g} s"
     )
     if args.dry_run:
+        print_summary(True, args, dry_run=True, t0=iso(t0))
         return 0
 
     log("staging the TX host")
     stage(tx, seq, waveforms, args.ssm_gains)
     hs_start_ms = int(hs_start * 1000)
-    api.schedule(
-        ids,
-        {
-            "id": hs_id,
-            "start_ms": hs_start_ms,
-            "duration_ms": int(args.hs_seconds * 1000),
-            "high_sensitivity": True,
-            "capture": False,
-            "label": f"Daily check {stamp}",
-        },
-    )
-    if args.capture_ms:
+    if args.sim:
+        log("sim: scheduling nothing on the sensors")
+    else:
         api.schedule(
             ids,
             {
-                "id": f"daily-{stamp}-iq",
-                "start_ms": int(t0 * 1000) - 250,
-                "duration_ms": args.capture_ms,
-                "label": f"Daily check tones {stamp}",
+                "id": hs_id,
+                "start_ms": hs_start_ms,
+                "duration_ms": int(args.hs_seconds * 1000),
+                "high_sensitivity": True,
+                "capture": False,
+                "label": f"Daily check {stamp}",
             },
         )
-    log(f"scheduled {hs_id} on {', '.join(ids)} ({api.kind})")
+        if args.capture_ms:
+            api.schedule(
+                ids,
+                {
+                    "id": f"daily-{stamp}-iq",
+                    "start_ms": int(t0 * 1000) - 250,
+                    "duration_ms": args.capture_ms,
+                    "label": f"Daily check tones {stamp}",
+                },
+            )
+        log(f"scheduled {hs_id} on {', '.join(ids)} ({api.kind})")
 
     log("tones: ssm-tx waits for its --utc-start")
     tones = run_tones(tx, args.center_freq, rate, t0, timeout=args.lead + 60)
@@ -788,28 +845,34 @@ def main() -> int:
         ep = run_epoch(tx, g, timeout=90)
         log(f"  rc {ep['rc']}, {len(ep['hops'])} hops logged")
         epochs.append(ep)
-    hs_end = hs_start + args.hs_seconds
-    last = max((ep["end"] or 0) for ep in epochs)
-    if last > hs_end:
-        log(
-            f"WARNING: the last epoch ended {last - hs_end:.1f} s after high sensitivity "
-            "did (raise --hs-seconds)"
-        )
-    wait = hs_end + 5 - time.time()
-    if wait > 0:
-        log(f"waiting {wait:.0f} s for the high-sensitivity run to end and its summary")
-        time.sleep(wait)
+    tx_ok = tones["rc"] == "0" and all(ep["rc"] == "0" for ep in epochs)
 
-    win = (hs_start - 1, max(hs_end, last) + 2)
-    results = [check_sensor(api, i, hs_id, hs_start_ms, steps, epochs, args, win) for i in ids]
-    for r in results:
-        print_result(r)
+    results = []
+    if not args.sim:
+        hs_end = hs_start + args.hs_seconds
+        last = max((ep["end"] or 0) for ep in epochs)
+        if last > hs_end:
+            log(
+                f"WARNING: the last epoch ended {last - hs_end:.1f} s after high sensitivity "
+                "did (raise --hs-seconds)"
+            )
+        wait = hs_end + 5 - time.time()
+        if wait > 0:
+            log(f"waiting {wait:.0f} s for the high-sensitivity run to end and its summary")
+            time.sleep(wait)
+
+        win = (hs_start - 1, max(hs_end, last) + 2)
+        results = [check_sensor(api, i, hs_id, hs_start_ms, steps, epochs, args, win) for i in ids]
+        for r in results:
+            print_result(r)
     report = {
         "stamp": stamp,
         "t0": iso(t0),
         "via": args.fleet or "sensors",
         "tx_host": args.tx_host,
         "tx_clock_offset_s": round(tx_skew, 4),
+        "grant_id": args.grant_id,
+        "sim": args.sim,
         "tone_offset_db": args.tone_offset_db,
         "sensors": sensors,
         "tones_tx": tones,
@@ -821,8 +884,19 @@ def main() -> int:
     if args.report:
         args.report.write_text(json.dumps(report, indent=1, default=str))
         log(f"report: {args.report}")
-    ok = all(r["ok"] for r in results)
-    print(f"\nDaily check: {'PASS' if ok else 'FAIL'}")
+    # sim: the sensors heard nothing, so pass on ssm-tx alone
+    ok = tx_ok if args.sim else all(r["ok"] for r in results)
+    print(f"\nDaily check: {'PASS' if ok else 'FAIL'}{' (sim: ssm-tx only)' if args.sim else ''}")
+    print_summary(
+        ok,
+        args,
+        t0=iso(t0),
+        tx_ok=tx_ok,
+        tones_rc=tones["rc"],
+        epochs_rc=[ep["rc"] for ep in epochs],
+        sensors=[sensor_summary(r) for r in results],
+        report=args.report,
+    )
     return 0 if ok else 1
 
 

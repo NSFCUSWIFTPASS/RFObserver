@@ -1,70 +1,77 @@
 # Bursts and attribution as OpenZMS annotations
 
-Status: draft, 2026-10-20. Supersedes the 2026-10-18 draft ("Bursts and attribution in ZMS
-observations"), which embedded bursts in the SigMF metadata (`rfobs:bursts`) and left the
-timing open. OpenZMS is adding a batched annotation API and sensor-set observation UUIDs;
-this design uses both. Open questions for OpenZMS are in
-`docs/openzms-annotation-questions.md`.
+Status: revised 2026-12-07 against the real endpoint (zms-dst e46638a), approved for
+implementation. First drafted 2026-10-20. Supersedes the 2026-10-18 draft ("Bursts and
+attribution in ZMS observations"), which embedded bursts in the SigMF metadata
+(`rfobs:bursts`) and left the timing open.
 
 ## Goal
 
-Every burst RFObserver detects goes to OpenZMS once, as an annotation on the averaged
-observation of the window it started in, with what is known about it: when and where it was,
-how strong, and what rtl_433 made of it. Every burst carries an `attribution` object,
-including when attribution is switched off, so a consumer can tell "not decoded" from "never
-tried" from "attribution disabled". The link is the observation's UUID, not timestamps.
+Every burst RFObs detects goes to OpenZMS once, as an annotation on the averaged observation
+of the window it started in, with what is known about it: when and where it was, how strong,
+and what the decoders made of it. Every burst carries an `attribution` object, including
+when attribution is switched off, so a consumer can tell "decoded", "tried, no match", "not
+tried, and why" and "attribution off" apart. The link is the observation's id, not
+timestamps.
+
+## The endpoint (zms-dst e46638a, `docs/annotations.md`)
+
+`POST {DST}/observations/{observation_id}/annotations`, `X-Api-Token` (the sensor's token;
+the policy accepts a monitor role), `Content-Type: application/json`. Body: one native
+annotation, or `{"annotations": [...]}`. One observation per request. The batch is one
+transaction: any invalid item fails the whole request with 400 and nothing is stored; an
+unknown observation is 404. 201 returns the created annotations with their ids.
+
+Native fields: `type` (required), `name`, `description`, `value` (JSON), `min_freq`,
+`max_freq`, `sample_start`, `sample_count`, `metrics` (optional time-series mapping targets,
+not used here). Measured on the local stack: 20 annotations per request, 77 ms median,
+347 ms max.
+
+OpenZMS does not yet accept a sensor-set observation id (`X-Api-Observation-Id` is honoured
+only with `X-Api-Observation-Path`, for direct writes), so bursts link by the id returned in
+the observation's 201.
 
 ## Decisions
 
 | Decision | Choice |
 |---|---|
-| Transport | Annotations, batched. Nothing burst-related in the SigMF metadata |
-| When a burst is sent | Once, when final: detected, and attribution finished, skipped or timed out |
-| Batch trigger | 20 final bursts or 0.5 s since the oldest one became sendable, whichever is first |
+| Transport | Native annotations, one request per observation. Nothing burst-related in the SigMF metadata |
+| When a burst is sent | Once, when final: its attribution outcome is known, or the 10 s timeout passed |
+| Batching | Per observation: send when 20 of its bursts are final, or 0.5 s after the first one became sendable |
 | Attribution timeout | 10 s after detection; then sent as `failed` with reason `timeout` |
-| Observation link, now | The observation id returned by OpenZMS when it accepts the observation |
-| Observation link, later | A UUID the sensor generates per window and sends with the observation |
-| Observations | Unchanged: submitted when their window closes, no hold |
+| Observation link | The `id` in DST's 201 for the window's observation; also stored on the `avg_windows` row |
+| Burst to window | The window whose `[start, start + duration)` holds the burst's start, matched in memory |
+| Observation time | The window's start (today it is the time the window closed) |
+| Observations | Unchanged otherwise: submitted when their window closes, no hold |
 
 ## How it fits together
 
 ```
-window closes ──> observation submitted ──> accepted (id) ──┐
-                                                            ├──> annotation queue ──> batch POST
-burst detected ──> attribution (rtl_433, <= 10 s) ──> final ┘     (20 or 0.5 s)
+window closes ──> observation submitted ──> 201 {id} ──> sender: window accepted (start, dur, id)
+burst detected ──> sender: burst pending ──> outcome (isolation / attribution) or 10 s ──> final
+final burst + accepted window ──> per-observation queue ──> POST (20 bursts or 0.5 s)
 ```
 
-1. Each averaged window gets an observation id. Phase 1: the `id` in OpenZMS's `201`
-   response. Phase 2: a `uuid4` the sensor generates when the window opens, stored on the
-   `avg_windows` row and sent with the observation.
-2. Each detection is assigned to the window containing its `start_time` (a burst that crosses
-   a window boundary belongs to the earlier window) and records that window's row id, and in
-   phase 2 its observation UUID.
-3. A burst becomes final when its attribution status is anything other than `pending`, or 10 s
-   after detection.
-4. A final burst is sendable once its observation has been accepted. Bursts of a rejected or
-   failed observation are not sent (see Error handling).
-5. The sender flushes sendable bursts as one batch when 20 are waiting or the oldest has waited
-   0.5 s. A batch only ever names accepted observations, because OpenZMS rejects a whole batch
-   when one observation is unknown.
+The sender (`zms/annotations.py`) runs on the event loop. It keeps:
 
-Annotations cannot be updated after creation, which is why a burst waits until it is final
-rather than being sent at detection and amended.
+- **Windows:** the recent windows (start, duration, tuning, state: `pending` / `accepted`
+  with id / `rejected`). A window is forgotten 60 s after it closes.
+- **Bursts:** each detected burst from detection until it is sent, with its detection
+  fields and its outcome once known.
+
+A burst is matched to a window by start time when both are known. A burst whose window was
+rejected, or that no window covers within 60 s, is dropped and counted. Annotations cannot
+be updated after creation, which is why a burst waits until it is final.
 
 ## Annotation
 
-Mapping onto the OpenZMS annotation fields (`store.Annotation` in zms-dst):
-
 | Field | Value |
 |---|---|
-| `observation_id` | The observation the burst's window was submitted as |
 | `type` | `"rfobs-burst"` |
-| `name` | The rtl_433 model when decoded (e.g. `"ssnmesh-like"`), else `"burst"` |
-| `description` | `null` |
+| `name` | The decoded model (e.g. `"SilverSpring-Mesh"`, `"RFID-Reader"`, `"SSM"`) when decoded, else `"burst"` |
 | `min_freq`, `max_freq` | Burst band edges in Hz, integers (`center -/+ bandwidth / 2`) |
-| `sample_start`, `sample_count` | `null`: the observation carries an averaged PSD, not IQ samples |
+| `sample_start`, `sample_count` | Omitted: the observation carries an averaged PSD, not IQ samples |
 | `value` | The burst object below |
-| `creator_id` | Per OpenZMS's answer (the gRPC call takes it from the caller today) |
 
 There is no time column on annotations, so the burst's times live in `value`.
 
@@ -88,20 +95,12 @@ Every key is always present; values that do not apply are `null`.
 }
 ```
 
-| Key | Meaning | Source |
-|---|---|---|
-| `schema` | Version of this object | constant |
-| `burst_id` | Detection id, the same id the sensor's database and burst files use | `detections.burst_id` |
-| `start`, `stop` | UTC, ISO 8601 with offset | `detections.start_time`, `stop_time` |
-| `duration_ms` | Burst duration | `detections.duration_ms` |
-| `center_freq_hz`, `bandwidth_hz` | Burst band midpoint and width | `detections` |
-| `peak_freq_hz` | Frequency of the peak bin | `detections.peak_freq_hz` |
-| `peak_power_db` | Peak bin power (the sensor's PSD units) | `detections.peak_power_db` |
-| `peak_snr_db` | Peak power minus the detector's per-bin noise floor at the peak bin | new, computed at detection |
-
-`peak_snr_db` is computed when the burst is detected, from the rolling detector's per-bin
-noise floor, so every burst has it whether or not isolation runs. (Today an SNR exists only
-inside the isolation gate, for bursts that reach it.)
+| Key | Source |
+|---|---|
+| `burst_id` | `detections.burst_id`, the id the sensor's database and burst files use |
+| `start`, `stop`, `duration_ms` | `detections` (UTC, ISO 8601 with offset) |
+| `center_freq_hz`, `bandwidth_hz`, `peak_freq_hz`, `peak_power_db` | `detections` |
+| `peak_snr_db` | New: peak power minus the detector's per-bin noise floor at the peak bin, computed for every burst at detection and stored as `detections.peak_snr_db` |
 
 ### Attribution object
 
@@ -110,9 +109,9 @@ inside the isolation gate, for bursts that reach it.)
   "enabled": true,
   "status": "decoded",
   "reason": null,
-  "decoder": "rtl_433",
+  "decoders": ["ssm", "rfid", "silverspring", "rtl433"],
   "attempted_at": "2026-10-15T16:06:56.906498+00:00",
-  "model": "ssnmesh-like",
+  "model": "SilverSpring-Mesh",
   "protocol_id": 383,
   "frames": 1,
   "fields": {"id": 1234}
@@ -121,114 +120,109 @@ inside the isolation gate, for bursts that reach it.)
 
 | Key | Meaning |
 |---|---|
-| `enabled` | Whether attribution was switched on when the burst was detected |
+| `enabled` | Whether isolation and attribution were both on when the burst was detected |
 | `status` | One of the values below |
 | `reason` | Why a burst was `not_attempted` or `failed`; `null` otherwise |
-| `decoder` | `"rtl_433"` when attribution is enabled, else `null` |
-| `attempted_at` | When rtl_433 ran (`null` unless `decoded`, `not_decoded` or `failed` after a run) |
-| `model` | rtl_433 model of the first decoded frame (`decoded` only) |
-| `protocol_id` | rtl_433 protocol number (`decoded` only) |
-| `frames` | Number of decoded frames (`decoded` only) |
-| `fields` | Decoded content of the first frame, without rtl_433's bookkeeping keys (`time`, `model`, `count`, `num_rows`, `rows`, `codes`, `mod`, `freq*`, `rssi`, `snr`, `noise`, `protocol`, `mic`); `decoded` only |
+| `decoders` | The attribution decoders enabled (`ATTRIBUTION_DECODERS`), `null` when disabled |
+| `attempted_at` | When the decoders ran (`null` unless `decoded` or `not_decoded`) |
+| `model`, `protocol_id`, `frames` | First decoded frame's model, rtl_433 protocol number (if any), number of frames (`decoded` only) |
+| `fields` | Decoded content of the first frame, without bookkeeping keys (`time`, `model`, `count`, `num_rows`, `rows`, `codes`, `mod`, `freq*`, `rssi`, `snr`, `noise`, `protocol`, `mic`); `decoded` only |
 
-`status` (there is no `pending`: a burst is only sent when final):
+`status`:
 
 | Value | Meaning |
 |---|---|
-| `decoded` | rtl_433 recognised the burst |
-| `not_decoded` | rtl_433 ran and nothing matched |
+| `decoded` | A decoder recognised the burst |
+| `not_decoded` | The decoders ran and nothing matched |
 | `not_attempted` | Attribution was on but this burst was not tried; see `reason` |
-| `failed` | rtl_433 errored (`reason: "error"`) or the 10 s timeout passed (`reason: "timeout"`) |
-| `disabled` | Attribution was off: `enabled` is `false` and every key other than `enabled` and `status` is `null` |
+| `failed` | A decoder errored (`reason: "error"`) or the 10 s timeout passed (`reason: "timeout"`) |
+| `disabled` | Isolation or attribution was off: `enabled` is `false` and every other key except `status` is `null` |
 
-`reason` for `not_attempted`, from the isolation outcomes the pipeline already has:
+`reason` for `not_attempted`, recorded per burst where the pipeline decides it:
 
-| Value | Isolation outcome today |
+| Value | Where |
 |---|---|
-| `below_snr` | Under `ISOLATION_SNR_DB` at the peak bin (counted as `gated_out`) |
-| `rate_limited` | Over `ISOLATION_MAX_PER_SEC` (counted as `gated_out`) |
+| `below_snr` | Isolation gate: under `ISOLATION_SNR_DB` at the peak bin |
+| `copy` | Isolation gate: a copy of a stronger burst (`ISOLATION_COPY_DB`) |
+| `rate_limited` | Isolation gate: over `ISOLATION_MAX_PER_SEC` (or the long-burst cap) |
+| `queue_full` | Isolation queue full, or dropped from the attribution queue for a stronger burst |
 | `iq_expired` | Samples already overwritten in the IQ ring |
-| `too_long` | Longer than `ISOLATION_MAX_BURST_SEC` |
-| `queue_full` | Isolation queue full |
-| `rtl433_unavailable` | Attribution on but rtl_433 not found |
 | `error` | Isolation raised an error for this burst |
+| `no_decoder` | No enabled decoder applies to the burst |
 
-Raw bit rows (rtl_433 `rows`, the hex payload) are not sent: they can be kilobytes per burst,
-and at HCRO volumes (sensor .35 logs about 568k detections a day) they would dominate. They
-stay in the sensor's database and the fleet Detections download.
+A burst longer than `ISOLATION_MAX_BURST_SEC` is isolated truncated and decoded like any
+other, so it takes its decoder's status.
+
+Raw bit rows (rtl_433 `rows`) are not sent: they can be kilobytes per burst, and at HCRO
+volumes (74,000 to 1.13 million detections per sensor per day, 21 to 28 November 2026) they
+would dominate. They stay in the sensor's database.
 
 ## Sensor changes
 
-1. **Window id.** `avg_windows` gains `observation_id TEXT` (nullable): the OpenZMS id once
-   accepted (phase 1), or the sensor UUID from creation (phase 2). The ZMS submit path records
-   the outcome per window: accepted (with id), rejected, or failed.
-2. **Detection to window.** `detections` gains `avg_window_id INTEGER` (and, in phase 2,
-   `observation_id TEXT`), set when the detection is stored, from the window containing its
-   start.
-3. **Per-burst isolation outcome.** `pipeline/isolation.py` counts outcomes but does not record
-   them per burst. Record each burst's outcome (including the split of `gated_out` into
-   `below_snr` and `rate_limited`, which today share one counter) where the sender can read it
-   by `burst_id`.
-4. **Peak SNR at detection.** The rolling detector computes `peak_snr_db` from its per-bin noise
-   floor when it emits a burst; it is stored with the detection.
-5. **Annotation sender** (`zms/annotations.py`). In-memory queue of bursts waiting to be final
-   or sendable, the 20 / 0.5 s flush, and the 10 s attribution timeout. Builds the burst object
-   from the detection row plus its attribution and isolation outcome. Sent through the OpenZMS
-   client's batch call.
-6. **Observation UUID (phase 2).** Generate the UUID when the window opens, send it with the
-   observation the way OpenZMS specifies, store it on the window and its detections. The
-   sender then no longer needs the `201` id, and a resubmitted observation keeps its UUID.
-7. **SigMF.** No change to `sigmf_formatter.py` (no `rfobs:bursts`).
+1. **Peak SNR at detection.** The burst thread computes `peak_snr_db` for every completed
+   burst with `peak_bin_snr` (today called only when isolation is on) and carries it on the
+   fingerprint; `detections.peak_snr_db REAL` is added by the column migration.
+2. **Per-burst outcome.** Isolation and attribution report `(burst_id, status, reason)` to an
+   optional outcome sink: the gate's per-burst reasons, `queue_full` at submit and drain,
+   `process_batch` states, attribution-queue evictions, and the worker's `failed` and
+   `no_decoder` branches. Decoded and not-decoded results come from the attribution result
+   itself. Thread-safe: the isolation thread hands outcomes to the loop.
+3. **Observation id.** `ZmsClient.send_sigmf_archive` and `ZmsMonitor.submit_observation`
+   return a `SubmitResult` (truthy when accepted) carrying the 201's `id`. The streaming
+   processor gives the sender the window's start, duration, tuning and result, and writes the
+   id to `avg_windows.observation_id` (new nullable column).
+4. **Observation time.** The envelope's timestamp is the window's start.
+5. **Sender** (`zms/annotations.py`): windows, pending bursts, per-observation batches, the
+   10 s timeout, the queue cap, counters. Built from the settings below, started with the ZMS
+   monitor, fed by the streaming processor (detections, outcomes, attribution results,
+   observation results). `ZmsClient.post_annotations(observation_id, annotations)` makes the
+   call.
+6. **Status.** `/api/zms/status` gains the sender's counters (sent, batches, dropped by
+   reason, pending).
 
 ## Error handling
 
-- **Observation rejected or failed:** its bursts are dropped from the queue and counted
-  (`annotations_dropped_no_observation`); observations are not retried today. In phase 2, if
-  OpenZMS makes a resubmit with the same UUID idempotent, a retried observation would let its
-  bursts go out.
-- **Annotation batch rejected:** logged with the status and the first error; the batch is
-  retried once after 5 s, then dropped and counted. A batch never mixes in an observation that
-  was not accepted, so an all-or-nothing rejection points at a real problem, not at one
-  missing observation.
-- **Sensor restart:** the queue is in memory. Bursts still waiting at shutdown are lost, as
-  unsent observations are today. Their data stays in the sensor's database.
-- **Missing pieces:** a burst whose isolation outcome or attribution record is missing is sent
-  with the status that can still be established; it is never held past the 10 s timeout.
-- **Backlog:** the queue is capped (default 10,000 bursts). Beyond that the oldest are dropped
-  and counted, so a ZMS outage cannot grow memory without bound.
+- **Observation rejected or failed:** its bursts are dropped and counted
+  (`dropped_no_observation`). Observations are not retried today.
+- **Batch rejected (400) or failed (timeout, 5xx):** retried once after 5 s, then dropped and
+  counted (`dropped_batch_error`), with the status and the first error logged. A 404 is not
+  retried.
+- **Sensor restart:** the sender is in memory; pending bursts are lost, as unsent
+  observations are today. Their data stays in the sensor's database.
+- **Backlog:** at most 10,000 pending bursts; beyond that the oldest are dropped and counted
+  (`dropped_queue_full`).
+- **Replay:** no observations are submitted during a replay, so no annotations either.
 
 ## Settings
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `ZMS_ANNOTATIONS_ENABLED` | `false` | Send burst annotations (needs ZMS submission on) |
-| `ZMS_ANNOTATION_BATCH` | `20` | Flush at this many sendable bursts |
-| `ZMS_ANNOTATION_FLUSH_SEC` | `0.5` | Flush when the oldest sendable burst has waited this long |
+| `ZMS_ANNOTATION_BATCH` | `20` | Send an observation's bursts at this many |
+| `ZMS_ANNOTATION_FLUSH_SEC` | `0.5` | ...or this long after the first became sendable |
 | `ZMS_ATTRIBUTION_TIMEOUT_SEC` | `10` | Send a burst as `failed` / `timeout` after this long |
-| `ZMS_ANNOTATION_QUEUE_MAX` | `10000` | Queue cap |
+| `ZMS_ANNOTATION_QUEUE_MAX` | `10000` | Pending-burst cap |
 
 ## Testing
 
 - Burst object: every key present for each `status` and `reason`, including attribution off;
   `name` is the model when decoded; `min_freq`/`max_freq` integers from the band.
-- Window assignment: a burst crossing a boundary goes to the window containing its start.
-- Sender: flush at 20 and at 0.5 s; a burst waits for its attribution, then goes out after
-  10 s as `failed` / `timeout`; nothing is sent before its observation is accepted; bursts of
-  a rejected observation are dropped and counted; a batch never contains a non-accepted
-  observation; the queue cap drops oldest first.
-- Each burst is sent exactly once.
-- Peak SNR: computed from the detector's noise floor at the peak bin.
-- Client: the batch call against a fake OpenZMS (request shape, error handling).
+- Window matching: a burst crossing a boundary goes to the window holding its start; a burst
+  waits for its window's result; a rejected window drops its bursts.
+- Sender: batch at 20 and at 0.5 s; one request per observation; a burst waits for its
+  outcome, then goes out after 10 s as `failed` / `timeout`; retry once then drop; queue cap
+  drops oldest first; each burst sent exactly once.
+- Outcomes: each isolation gate reason, `queue_full`, eviction, `failed`, `no_decoder`.
+- Peak SNR: computed with isolation off, stored on the detection.
+- Client: `post_annotations` request shape and status handling; `SubmitResult` id parsing.
+- End to end against the local OpenZMS stack (`scripts/zms_local_setup.py`): a mock sensor's
+  observations carry annotations whose `observation_id` is the observation's.
 
 ## Not in scope
 
-- The interference flag and per-bin violations (still always false; separate change, see the
-  violation-flag note).
+- The interference flag and per-bin violations.
 - Raw bit rows.
-- Retrying failed observations (depends on OpenZMS making resubmits idempotent).
-
-## Depends on OpenZMS
-
-See `docs/openzms-annotation-questions.md`. Building the sender waits on the batch endpoint's
-transport and auth; everything up to the burst object (window ids, detection to window,
-per-burst outcome, peak SNR) can be built now.
+- Retrying failed observations, and sensor-set observation ids (OpenZMS supports neither for
+  this path yet).
+- Mapping annotations into OpenZMS time series (`metrics`); possible later with no change to
+  the sender beyond adding the target.

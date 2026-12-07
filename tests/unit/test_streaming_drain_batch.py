@@ -28,6 +28,8 @@ def _proc(db: Any, *, replay: bool = False) -> StreamingProcessor:
     proc._receiver = object()
     proc._settings = type("S", (), {"BANDWIDTH": 2_000_000, "GAIN": 30})()
     proc._burst_result_queue = asyncio.Queue()
+    proc._zms_monitor = None
+    proc._attrib_worker = None
     return proc
 
 
@@ -81,3 +83,14 @@ async def test_rows_made_under_a_high_sensitivity_run_carry_its_id() -> None:
     await proc._burst_result_queue.put(([_burst()], 915e6, None))
     await proc._drain_burst_results()
     assert [r["hs_run"] for r in db.batches[0]] == ["r1", None]
+
+
+@pytest.mark.asyncio
+async def test_rows_carry_the_burst_peak_snr() -> None:
+    db = _BatchDB()
+    proc = _proc(db)
+    b = _burst()
+    b.peak_snr_db = 21.5
+    await proc._burst_result_queue.put(([b, _burst()], 915e6, None))
+    await proc._drain_burst_results()
+    assert [r["peak_snr_db"] for r in db.batches[0]] == [21.5, None]

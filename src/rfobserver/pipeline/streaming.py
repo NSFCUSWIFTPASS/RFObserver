@@ -63,6 +63,8 @@ from rfobserver.storage.governor import (
     resolve_floor,
 )
 from rfobserver.storage.priority import BackgroundPower, MeanPower, classify
+from rfobserver.zms.annotations import AnnotationSender
+from rfobserver.zms.client import SubmitResult
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Sequence
@@ -84,6 +86,7 @@ if TYPE_CHECKING:
     from rfobserver.storage.governor import StorageGovernor
     from rfobserver.storage.local import LocalStorage
     from rfobserver.web.websocket import LiveBroadcast
+    from rfobserver.zms.annotations import Window
     from rfobserver.zms.monitor import ZmsMonitor
 
 logger = logging.getLogger(__name__)
@@ -636,6 +639,20 @@ def peak_bin_snr(
     return float(burst.peak_power_db - float(np.asarray(noise_per_bin)[idx]))
 
 
+def _set_peak_snr(
+    rolling_detector: RollingBurstDetector,
+    psd_grid: PSDGridResult,
+    bursts: list[BurstFingerprint],
+) -> None:
+    """Set peak_snr_db on each burst from the evaluation that completed it."""
+    det = rolling_detector.last_detection
+    noise = det.noise_floor_per_bin if det is not None else None
+    fallback = det.noise_floor_db if det is not None else -200.0
+    center = float(rolling_detector._center_freq_hz)
+    for b in bursts:
+        b.peak_snr_db = peak_bin_snr(b, noise, psd_grid.freq_axis, center, fallback)
+
+
 # Wait after a high-sensitivity run ends before its summary, so its last
 # bursts and tones are in the database.
 _HS_SUMMARY_DELAY_SEC = 3.0
@@ -934,6 +951,10 @@ class StreamingProcessor:
         self._attrib_worker: AttributionWorker | None = None
         self._attrib_task: asyncio.Task[None] | None = None
         self._rtl_status: str | None = None
+        # Burst annotations on the OpenZMS observations (zms/annotations.py),
+        # fed while _annotations_active().
+        self._annotations = AnnotationSender(settings, self._post_annotations)
+        self._annotation_task: asyncio.Task[None] | None = None
         # Newest decoded attributions, for the live overlay labels.
         self._labels: collections.deque[dict[str, Any]] = collections.deque(maxlen=50)
         # Burst times are the detector's clock: when it evaluated, minus rows
@@ -1113,6 +1134,8 @@ class StreamingProcessor:
 
         self._start_isolation()
         self._start_tone_detector()
+        if not self._replay_mode:
+            self._annotation_task = self._loop.create_task(self._annotations.run())
 
         if self._sched_writer is not None:
             self._sched_writer.start()
@@ -1149,6 +1172,11 @@ class StreamingProcessor:
                 # stage (its stop() joins a worker thread, so off the loop), then
                 # the attribution worker.
                 await self._stop_isolation()
+                if self._annotation_task is not None:
+                    self._annotation_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await self._annotation_task
+                    self._annotation_task = None
                 self.high_sensitivity.end_now("stopped")
                 await self._stop_tone_detector()
                 self._recctl_queue.put(None)
@@ -1221,6 +1249,7 @@ class StreamingProcessor:
                 replay_source=replay_source,
                 on_label=self._add_label,
                 max_per_sec=self.high_sensitivity.isolation_max_per_sec,
+                on_burst_outcome=None if self._replay_mode else self._report_burst_outcome,
             )
         except Exception as exc:
             # Isolation is an add-on: the pipeline runs without it. Say why in
@@ -1347,8 +1376,48 @@ class StreamingProcessor:
             while len(self._burst_capture_ms) > self._BURST_CAPTURE_KEEP:
                 self._burst_capture_ms.popitem(last=False)
 
+    # -- OpenZMS burst annotations --
+
+    def _annotations_active(self) -> bool:
+        """Bursts go to OpenZMS as annotations: switched on, a monitor
+        attached, and not a replay (which submits no observations)."""
+        return (
+            not self._replay_mode
+            and self._zms_monitor is not None
+            and bool(self._settings.ZMS_ANNOTATIONS_ENABLED)
+        )
+
+    async def _post_annotations(
+        self, observation_id: str, annotations: list[dict[str, Any]]
+    ) -> SubmitResult:
+        zms = self._zms_monitor
+        if zms is None:
+            return SubmitResult(False, error="ZMS monitor detached")
+        return await zms.post_annotations(observation_id, annotations)
+
+    def _report_burst_outcome(self, burst_id: str, status: str, reason: str | None) -> None:
+        """Isolation / attribution outcome callback, from any thread."""
+        loop = self._loop
+        if loop is None or not self._annotations_active():
+            return
+        with contextlib.suppress(RuntimeError):  # the loop has closed
+            loop.call_soon_threadsafe(self._annotations.burst_outcome, burst_id, status, reason)
+
+    async def _save_observation_id(
+        self, start_time: datetime, center_hz: float, observation_id: str
+    ) -> None:
+        try:
+            await self._db.set_avg_window_observation_id(
+                start_time=start_time, sdr_center_freq_hz=center_hz, observation_id=observation_id
+            )
+        except Exception:
+            logger.exception("Saving the ZMS observation id failed")
+
     def _add_label(self, r: AttributionResult) -> None:
-        """Attribution sink (runs on the loop): keep decoded labels for the overlay."""
+        """Attribution sink (runs on the loop): keep decoded labels for the
+        overlay, and hand every result to the annotation sender."""
+        if self._annotations_active():
+            self._annotations.attribution_result(r)
         burst_id = r.item.burst_id
         with self._burst_capture_lock:
             span = self._burst_capture_ms.pop(burst_id, None)
@@ -3822,6 +3891,8 @@ class StreamingProcessor:
                 )
                 # The run in force when these bursts were made (None: routine).
                 hs_run_id = self._hs_run_id()
+                if completed_bursts:
+                    _set_peak_snr(rolling_detector, psd_grid, completed_bursts)
                 if rolling_detector._rows_since_eval < prev_rows_since_eval:
                     last_det = rolling_detector._last_detection
                     if last_det is not None and last_det.noise_floor_per_bin is not None:
@@ -3903,16 +3974,12 @@ class StreamingProcessor:
         from rfobserver.pipeline.isolation import BurstCandidate, IsolationBatch, RingSource
 
         assert self._isolation is not None
-        det = rolling_detector.last_detection
-        noise = det.noise_floor_per_bin if det is not None else None
-        fallback = det.noise_floor_db if det is not None else -200.0
+        if any(b.peak_snr_db is None for b in completed_bursts):
+            _set_peak_snr(rolling_detector, psd_grid, completed_bursts)
         center = float(rolling_detector._center_freq_hz)
         self._isolation.submit(
             IsolationBatch(
-                [
-                    BurstCandidate(b, peak_bin_snr(b, noise, psd_grid.freq_axis, center, fallback))
-                    for b in completed_bursts
-                ],
+                [BurstCandidate(b, float(b.peak_snr_db or 0.0)) for b in completed_bursts],
                 center,
                 float(self._settings.BANDWIDTH),
                 RingSource(self._pre_trigger_buf),
@@ -4184,7 +4251,11 @@ class StreamingProcessor:
         )
 
     def _build_envelope(
-        self, avg_powers: list[float], result: _StreamResult, iq_stats: IQStatistics
+        self,
+        avg_powers: list[float],
+        result: _StreamResult,
+        iq_stats: IQStatistics,
+        start_time: datetime | None = None,
     ) -> ProcessedDataEnvelope:
         """Construct a ProcessedDataEnvelope from a DURATION_SEC-averaged result.
 
@@ -4192,6 +4263,9 @@ class StreamingProcessor:
         ``source_path`` is left empty rather than pointing at a fake path.
         Downstream consumers that key off ``source_path`` should treat
         empty as "sensor-processed; no IQ file available".
+
+        The timestamp is the window's start (``start_time``), so the
+        observation and the bursts annotated on it share one timeline.
         """
         from pathlib import Path
 
@@ -4210,7 +4284,7 @@ class StreamingProcessor:
             organization=s.ORGANIZATION,
             serial=self._receiver.serial,
             frequency=result.center_freq_hz,
-            timestamp=datetime.now(timezone.utc),
+            timestamp=start_time or datetime.now(timezone.utc),
             source_path=Path(""),
             gain=s.GAIN,
             sampling_rate=s.BANDWIDTH,
@@ -4359,20 +4433,39 @@ class StreamingProcessor:
         if self._zms_monitor is None:
             return
         try:
-            envelope = self._build_envelope(avg_powers, result, iq_stats)
+            envelope = self._build_envelope(avg_powers, result, iq_stats, start_time)
         except Exception:
             logger.exception("Envelope construction failed (chunk #%d)", result.capture_num)
             return
 
-        if self._zms_monitor is not None:
-            asyncio.create_task(
-                self._zms_submit_async(envelope, result.capture_num, bool(interference))
+        window = None
+        if self._annotations_active():
+            window = self._annotations.window_closed(
+                start_time, duration_sec, float(result.center_freq_hz)
             )
+        asyncio.create_task(
+            self._zms_submit_async(
+                envelope,
+                result.capture_num,
+                bool(interference),
+                window=window,
+                start_time=start_time,
+                center_hz=float(result.center_freq_hz),
+            )
+        )
 
     async def _zms_submit_async(
-        self, envelope: ProcessedDataEnvelope, chunk_num: int, interference: bool = False
+        self,
+        envelope: ProcessedDataEnvelope,
+        chunk_num: int,
+        interference: bool = False,
+        *,
+        window: Window | None = None,
+        start_time: datetime | None = None,
+        center_hz: float | None = None,
     ) -> None:
         timeout = max(15.0, 5.0 * self._settings.DURATION_SEC)
+        ok: Any = None
         try:
             ok = await asyncio.wait_for(
                 self._zms_monitor.submit_observation(  # type: ignore[union-attr]
@@ -4386,6 +4479,16 @@ class StreamingProcessor:
             logger.warning("ZMS submit timed out (chunk #%d) after %.1fs", chunk_num, timeout)
         except Exception:
             logger.exception("ZMS observation submission failed")
+        finally:
+            if window is not None:
+                self._annotations.window_result(window, ok)
+        obs_id = getattr(ok, "id", None) if ok else None
+        if obs_id and start_time is not None and center_hz is not None:
+            # Behind the window's own insert in the ordered writer.
+            self._db_writer.submit(
+                functools.partial(self._save_observation_id, start_time, center_hz, obs_id),
+                window_start=start_time,
+            )
 
     async def _drain_burst_results(self) -> None:
         """Process all pending burst results from the burst detection thread."""
@@ -4411,10 +4514,24 @@ class StreamingProcessor:
             )
             gain_db = float(getattr(rx_config, "gain_db", None) or self._settings.GAIN)
             device_serial = getattr(self._receiver, "serial", None)
+            annotate = self._annotations_active()
+            attr_on = self._attrib_worker is not None
+            decoders = None
+            if annotate and attr_on:
+                from rfobserver.pipeline.attribution import enabled_decoders
+
+                decoders = sorted(enabled_decoders(self._settings))
 
             for burst in bursts:
                 if self._replay_mode:
                     continue
+                if annotate:
+                    self._annotations.burst_detected(
+                        burst,
+                        float(sdr_center_freq_hz),
+                        attribution_enabled=attr_on,
+                        decoders=decoders,
+                    )
                 rows.append(
                     {
                         "burst_id": burst.burst_id,
@@ -4434,6 +4551,7 @@ class StreamingProcessor:
                         "antenna": "RX2",
                         "device_serial": device_serial,
                         "hs_run": hs_run_id,
+                        "peak_snr_db": burst.peak_snr_db,
                     }
                 )
 

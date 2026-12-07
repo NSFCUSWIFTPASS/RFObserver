@@ -1860,3 +1860,52 @@ async def test_close_open_keeps_the_planned_end_when_it_is_earlier(db):
     )
     await db.hs_run_close_open("restart", ended=5000.0, started_before=5000.0)
     assert (await db.hs_run_get("r"))["ended"] == 70.0
+
+
+async def test_peak_snr_roundtrips_through_insert_detections(db):
+    row = dict(
+        start_time=datetime(2026, 1, 1),
+        stop_time=datetime(2026, 1, 1, 0, 0, 1),
+        center_freq_hz=915e6,
+        bandwidth_hz=1e6,
+        peak_power_db=-30.0,
+        duration_ms=1000.0,
+        detection_timestamp=datetime(2026, 1, 1),
+    )
+    await db.insert_detections(
+        [{**row, "burst_id": "a", "peak_snr_db": 18.25}, {**row, "burst_id": "b"}]
+    )
+    got = {r["burst_id"]: r["peak_snr_db"] for r in await db.query_detections()}
+    assert got == {"a": 18.25, "b": None}
+
+
+async def test_observation_id_is_set_on_the_stored_window(db):
+    start = datetime(2026, 12, 7, 12, 0, 0, 250000, tzinfo=timezone.utc)
+    await db.insert_avg_window(
+        start_time=start,
+        duration_sec=1.0,
+        sdr_center_freq_hz=915e6,
+        sample_rate_hz=26e6,
+        gain_db=35.0,
+        num_bins=2,
+        freq_start_hz=0.0,
+        freq_step_hz=1.0,
+        pwr_avg=-70.0,
+        pwr_max=-50.0,
+        pwr_median=-72.0,
+        pwr_std=3.0,
+        kurtosis=1.0,
+        powers=[-70.0, -60.0],
+    )
+    assert (
+        await db.set_avg_window_observation_id(
+            start_time=start, sdr_center_freq_hz=2437e6, observation_id="x"
+        )
+        == 0
+    )
+    n = await db.set_avg_window_observation_id(
+        start_time=start, sdr_center_freq_hz=915e6, observation_id="obs-1"
+    )
+    assert n == 1
+    async with db._db.execute("SELECT observation_id FROM avg_windows") as cur:
+        assert [r[0] for r in await cur.fetchall()] == ["obs-1"]

@@ -60,7 +60,7 @@ def _pass_decoder(extra: list[str]) -> str:
     return "rtl433"
 
 
-def _model_decoder(model: str | None) -> str:
+def model_decoder(model: str | None) -> str:
     """Which decoder a decoded model name belongs to."""
     return {
         "SSM": "ssm",
@@ -72,7 +72,7 @@ def _model_decoder(model: str | None) -> str:
 
 
 def _enabled_frames(frames: Iterable[dict], enabled: frozenset[str]) -> list[dict]:
-    return [f for f in frames if _model_decoder(f.get("model")) in enabled]
+    return [f for f in frames if model_decoder(f.get("model")) in enabled]
 
 
 def find_rtl433(override: str | None = None) -> str | None:
@@ -135,6 +135,13 @@ class AttributionResult:
 
 
 Sink = Callable[[AttributionResult], Awaitable[None]]
+
+# Per-burst outcome report: (burst_id, status, reason). Statuses and reasons are
+# the annotation spec's (docs/superpowers/specs/2026-10-20-zms-burst-annotations-design.md):
+# "not_attempted" with below_snr / copy / rate_limited / queue_full / iq_expired
+# / error / no_decoder, or "failed" with error. Decoded and not-decoded bursts
+# come from the AttributionResult itself. Must be safe to call from any thread.
+BurstOutcome = Callable[[str, str, "str | None"], None]
 
 
 class DbSink:
@@ -218,11 +225,18 @@ class StrongestQueue:
     (lowest power_db) is evicted; get() returns the strongest first. The live
     producer never blocks - put_nowait always returns immediately."""
 
-    def __init__(self, maxsize: int) -> None:
+    def __init__(self, maxsize: int, on_evict: Callable[[str], None] | None = None) -> None:
         self._maxsize = maxsize
         self._items: list[AttributionItem] = []
         self._not_empty = asyncio.Event()
         self.dropped = 0
+        # Called with the burst_id of every item dropped or evicted.
+        self._on_evict = on_evict
+
+    def _evicted(self, item: AttributionItem) -> None:
+        self.dropped += 1
+        if self._on_evict is not None:
+            self._on_evict(item.burst_id)
 
     def qsize(self) -> int:
         return len(self._items)
@@ -234,11 +248,10 @@ class StrongestQueue:
             return True
         weakest_idx = min(range(len(self._items)), key=lambda i: self._items[i].power_db)
         if item.power_db <= self._items[weakest_idx].power_db:
-            self.dropped += 1
+            self._evicted(item)
             return False
-        self._items.pop(weakest_idx)
+        self._evicted(self._items.pop(weakest_idx))
         self._items.append(item)
-        self.dropped += 1
         self._not_empty.set()
         return True
 
@@ -270,8 +283,10 @@ class AttributionWorker:
         sinks: list[Sink] | None = None,
         on_outcome: Callable[[str], None] | None = None,
         decoders: Callable[[], frozenset[str]] | None = None,
+        on_burst_outcome: BurstOutcome | None = None,
     ) -> None:
         self._db = database
+        self._on_burst_outcome = on_burst_outcome
         self._rtl = rtl_path
         self._decoders = decoders or (lambda: frozenset(ALL_DECODERS))
         self.queue = queue if queue is not None else StrongestQueue(maxsize=64)
@@ -285,6 +300,10 @@ class AttributionWorker:
     def _count(self, outcome: str) -> None:
         if self._on_outcome is not None:
             self._on_outcome(outcome)
+
+    def _report(self, burst_id: str, status: str, reason: str) -> None:
+        if self._on_burst_outcome is not None:
+            self._on_burst_outcome(burst_id, status, reason)
 
     async def run(self) -> None:
         try:
@@ -390,11 +409,13 @@ class AttributionWorker:
                 except Exception:
                     logger.exception("rtl_433 decode failed for burst %s", item.burst_id)
                     self._count("failed")
+                    self._report(item.burst_id, "failed", "error")
                     continue
                 # rtl_433's default set can also decode a model switched off here.
                 frames = _enabled_frames(frames, enabled)
             if not attempted:
                 self._count("skipped")
+                self._report(item.burst_id, "not_attempted", "no_decoder")
                 continue
             if frames:
                 model = frames[0].get("model")

@@ -965,3 +965,85 @@ async def test_no_interference_threshold_leaves_the_flag_unset(tmp_path):
     # NULL in the DB means "not evaluated"; ZMS still gets an explicit false.
     assert db.insert_avg_window.call_args.kwargs["interference"] is None
     proc._zms_monitor.submit_observation.assert_awaited_once_with("envelope", interference=False)
+
+
+# --- burst annotations: observation id and envelope time (2026-12-07) ---
+
+
+@pytest.mark.asyncio
+async def test_the_envelope_is_timed_at_the_window_start(tmp_path):
+    proc, _ = _proc(tmp_path)
+    proc._receiver.serial = "sim0"
+    env = proc._build_envelope([-80.0, -70.0, -60.0, -50.0], _result(), _stats(), _T0)
+    assert env.metadata.timestamp == _T0
+
+
+@pytest.mark.asyncio
+async def test_an_accepted_observation_id_is_stored_and_its_bursts_annotated(tmp_path):
+    import json
+
+    from rfobserver.models import BurstFingerprint
+    from rfobserver.pipeline.attribution import AttributionItem, AttributionResult
+    from rfobserver.zms.client import SubmitResult
+
+    proc, db = _proc(tmp_path)
+    proc._settings.ZMS_ANNOTATIONS_ENABLED = True
+    db.insert_detections = AsyncMock()
+    db.set_avg_window_observation_id = AsyncMock(return_value=1)
+    proc._build_envelope = MagicMock(return_value="envelope")
+    proc._zms_monitor.submit_observation = AsyncMock(return_value=SubmitResult(True, 201, "obs-7"))
+    proc._zms_monitor.post_annotations = AsyncMock(return_value=SubmitResult(True, 201))
+
+    start = _T0 + timedelta(milliseconds=100)
+    burst = BurstFingerprint(
+        burst_id="b1",
+        start_time=start,
+        stop_time=start,
+        center_freq_hz=2.437e9,
+        bandwidth_hz=1e5,
+        peak_power_db=-40.0,
+        peak_snr_db=30.0,
+    )
+    proc._attrib_worker = MagicMock()  # attribution on
+    await proc._burst_result_queue.put(([burst], 2_437_000_000, None))
+    await proc._drain_burst_results()
+    item = AttributionItem("b1", b"", 1_600_000, [], -40.0)
+    frames = json.dumps({"decoded": True, "at": "x", "frames": [{"model": "RFID-Reader"}]})
+    proc._add_label(AttributionResult(item, "RFID-Reader", None, frames, "decoded"))
+    await proc._publish_processed(
+        [-80.0, -70.0, -60.0, -50.0], _result(), _stats(), start_time=_T0, duration_sec=0.5
+    )
+    for _ in range(5):
+        await asyncio.sleep(0)
+    await _drain(proc)
+    db.set_avg_window_observation_id.assert_awaited_once_with(
+        start_time=_T0, sdr_center_freq_hz=2_437_000_000.0, observation_id="obs-7"
+    )
+    proc._annotations.tick()
+    proc._annotations._clock = lambda: 1e12  # past the flush interval
+    proc._annotations.tick()
+    for _ in range(5):
+        await asyncio.sleep(0)
+    oid, anns = proc._zms_monitor.post_annotations.await_args.args
+    assert oid == "obs-7"
+    assert [a["value"]["burst_id"] for a in anns] == ["b1"]
+    assert anns[0]["name"] == "RFID-Reader"
+
+
+@pytest.mark.asyncio
+async def test_annotations_off_sends_nothing(tmp_path):
+    from rfobserver.zms.client import SubmitResult
+
+    proc, db = _proc(tmp_path)
+    db.set_avg_window_observation_id = AsyncMock(return_value=1)
+    proc._build_envelope = MagicMock(return_value="envelope")
+    proc._zms_monitor.submit_observation = AsyncMock(return_value=SubmitResult(True, 201, "obs-7"))
+    await proc._publish_processed(
+        [-80.0, -70.0, -60.0, -50.0], _result(), _stats(), start_time=_T0, duration_sec=0.5
+    )
+    for _ in range(5):
+        await asyncio.sleep(0)
+    await _drain(proc)
+    # The id is still recorded on the window; no window is tracked for bursts.
+    db.set_avg_window_observation_id.assert_awaited_once()
+    assert len(proc._annotations._windows) == 0

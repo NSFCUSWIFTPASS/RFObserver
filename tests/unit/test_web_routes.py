@@ -376,6 +376,20 @@ class TestConfigApply:
         assert "bogus" in resp.json()["detail"]
         assert before == settings.ATTRIBUTION_DECODERS
 
+    def test_apply_annotation_decoders_is_live_normalized_and_checked(
+        self, client_with_processor, monkeypatch, tmp_path
+    ):
+        monkeypatch.chdir(tmp_path)  # the apply writes .env in the working directory
+        client, settings, processor = client_with_processor
+        assert settings.ZMS_ANNOTATION_DECODERS == "silverspring,rfid"
+        resp = client.post("/config/apply", json={"zms_annotation_decoders": " RFID,ssm "})
+        assert resp.status_code == 200
+        assert settings.ZMS_ANNOTATION_DECODERS == "ssm,rfid"
+        processor.reconfigure.assert_not_called()  # the sender reads it per burst
+        resp = client.post("/config/apply", json={"zms_annotation_decoders": "rfid,bogus"})
+        assert resp.status_code == 400 and "bogus" in resp.json()["detail"]
+        assert settings.ZMS_ANNOTATION_DECODERS == "ssm,rfid"
+
     def test_apply_interference_threshold_is_live_and_clearable(
         self, client_with_processor, monkeypatch, tmp_path
     ):
@@ -1566,3 +1580,15 @@ def test_dashboard_embeds_configs_and_prefs(settings):
 
 def test_dashboard_without_a_database_embeds_an_empty_boot(client):
     assert '<script type="application/json" id="avg-boot">{}</script>' in client.get("/").text
+
+
+def test_zms_status_carries_the_annotation_counters(client_with_processor):
+    from rfobserver.zms.annotations import AnnotationSender
+
+    client, settings, processor = client_with_processor
+    processor._zms_monitor = None
+    processor._annotations = AnnotationSender(settings, post=None)  # type: ignore[arg-type]
+    processor._annotations.counts["sent"] = 7
+    ann = client.get("/api/zms/status").json()["annotations"]
+    assert ann["enabled"] is False
+    assert ann["sent"] == 7 and ann["pending"] == 0 and ann["dropped_batch_error"] == 0

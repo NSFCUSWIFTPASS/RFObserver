@@ -660,6 +660,12 @@ def build_zms_status_payload(settings: Any, proc: Any) -> dict[str, Any]:
     """
     zms = getattr(proc, "_zms_monitor", None) if proc else None
     enabled = bool(settings.ZMS_ENABLED and settings.zms)
+    from rfobserver.zms.annotations import AnnotationSender
+
+    sender = getattr(proc, "_annotations", None) if proc else None
+    annotations: dict[str, Any] = {"enabled": bool(settings.ZMS_ANNOTATIONS_ENABLED)}
+    if isinstance(sender, AnnotationSender):
+        annotations.update(sender.status())
     if zms is None:
         return {
             "enabled": enabled,
@@ -668,6 +674,7 @@ def build_zms_status_payload(settings: Any, proc: Any) -> dict[str, Any]:
             "last_sent": None,
             "monitor_id": settings.ZMS_MONITOR_ID,
             "missing": settings.zms_missing,
+            "annotations": annotations,
         }
     return {
         "enabled": enabled,
@@ -677,6 +684,7 @@ def build_zms_status_payload(settings: Any, proc: Any) -> dict[str, Any]:
         "monitor_id": settings.ZMS_MONITOR_ID,
         "missing": settings.zms_missing,
         "op_status": getattr(zms, "_op_status", "unknown"),
+        "annotations": annotations,
     }
 
 

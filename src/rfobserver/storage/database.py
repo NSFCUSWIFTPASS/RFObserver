@@ -107,8 +107,8 @@ _INSERT_DETECTION_SQL = """INSERT OR IGNORE INTO detections
    (burst_id, start_time, stop_time, center_freq_hz, bandwidth_hz,
     peak_power_db, duration_ms, detection_timestamp,
     sdr_center_freq_hz, sample_rate_hz, lo_offset_hz, analog_bw_hz,
-    gain_db, antenna, device_serial, peak_freq_hz, hs_run)
-   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
+    gain_db, antenna, device_serial, peak_freq_hz, hs_run, peak_snr_db)
+   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"""
 
 _UPSERT_AVG_MINUTE_SQL = """INSERT OR REPLACE INTO avg_minutes
     (minute_start, sdr_center_freq_hz, n, sample_rate_hz, gain_db,
@@ -134,6 +134,7 @@ def _detection_row(
     device_serial: str | None = None,
     peak_freq_hz: float = 0.0,
     hs_run: str | None = None,
+    peak_snr_db: float | None = None,
 ) -> tuple[Any, ...]:
     return (
         burst_id,
@@ -153,6 +154,7 @@ def _detection_row(
         device_serial,
         peak_freq_hz,
         hs_run,
+        peak_snr_db,
     )
 
 
@@ -408,6 +410,13 @@ _DETECTION_ATTRIBUTION_COLUMNS: dict[str, str] = {
 
 # The high-sensitivity run a detection was made in (NULL: routine).
 _DETECTION_HS_COLUMNS: dict[str, str] = {"hs_run": "TEXT"}
+
+# Peak power over the detector's per-bin noise floor at the peak bin, dB.
+_DETECTION_SNR_COLUMNS: dict[str, str] = {"peak_snr_db": "REAL"}
+
+# The id OpenZMS DST gave the window's observation (NULL: not submitted, or
+# not accepted). Burst annotations are posted against it.
+_AVG_WINDOW_ZMS_COLUMNS: dict[str, str] = {"observation_id": "TEXT"}
 
 # High-sensitivity run summaries kept.
 HS_RUNS_KEPT = 50
@@ -748,6 +757,8 @@ class SensorDatabase:
         await self._migrate_iq_capture_columns()
         await self._migrate_collection_columns()
         await self._migrate_avg_windows_psd_nullable()
+        # After the rebuild above, whose column list predates these.
+        await self._migrate_avg_windows_columns()
         # Created after migration: on a pre-existing DB the indexed column is
         # added by the migration above, so this can't run inside SCHEMA.
         await self._db.execute(
@@ -782,6 +793,7 @@ class SensorDatabase:
             **_DETECTION_SDR_COLUMNS,
             **_DETECTION_ATTRIBUTION_COLUMNS,
             **_DETECTION_HS_COLUMNS,
+            **_DETECTION_SNR_COLUMNS,
         }.items():
             if column not in existing:
                 await self._db.execute(f"ALTER TABLE detections ADD COLUMN {column} {col_type}")
@@ -810,6 +822,16 @@ class SensorDatabase:
                     f"ALTER TABLE collection_hours ADD COLUMN {column} {col_type}"
                 )
                 logger.info("Migrated collection_hours: added column %s", column)
+
+    async def _migrate_avg_windows_columns(self) -> None:
+        """Add the columns avg_windows gained after its original schema."""
+        assert self._db is not None
+        async with self._db.execute("PRAGMA table_info(avg_windows)") as cursor:
+            existing = {row[1] for row in await cursor.fetchall()}
+        for column, col_type in _AVG_WINDOW_ZMS_COLUMNS.items():
+            if column not in existing:
+                await self._db.execute(f"ALTER TABLE avg_windows ADD COLUMN {column} {col_type}")
+                logger.info("Migrated avg_windows: added column %s", column)
 
     async def _migrate_avg_windows_psd_nullable(self) -> None:
         """Make avg_windows.psd_powers nullable on DBs created with NOT NULL.
@@ -1224,6 +1246,21 @@ class SensorDatabase:
             ),
         )
         await self._db.commit()
+
+    @_guarded_write
+    async def set_avg_window_observation_id(
+        self, *, start_time: datetime, sdr_center_freq_hz: float, observation_id: str
+    ) -> int:
+        """Record the OpenZMS observation id on a stored window. Returns the
+        number of rows updated (0 when the window was not stored)."""
+        assert self._db is not None
+        cursor = await self._db.execute(
+            "UPDATE avg_windows SET observation_id = ? "
+            "WHERE start_time = ? AND sdr_center_freq_hz = ?",
+            (observation_id, start_time.isoformat(), sdr_center_freq_hz),
+        )
+        await self._db.commit()
+        return int(cursor.rowcount)
 
     @_guarded_write
     async def insert_iq_capture(

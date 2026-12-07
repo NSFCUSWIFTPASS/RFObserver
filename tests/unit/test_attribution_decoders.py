@@ -293,3 +293,33 @@ def test_tone_detector_is_off_by_default():
     s = AppSettings(_env_file=None)
     assert s.TONE_DETECTOR_ENABLED is False
     assert s.TONE_DETECTOR_THRESHOLD_DB > 0
+
+
+async def test_skipped_and_failed_bursts_are_reported(monkeypatch):
+    reports = []
+
+    async def run(enabled):
+        q = StrongestQueue(4)
+        w = AttributionWorker(
+            None,
+            "/bin/true",
+            queue=q,
+            sinks=[],
+            decoders=lambda: frozenset(enabled),
+            on_burst_outcome=lambda *r: reports.append(r),
+        )
+        q.put_nowait(_item(WIDE))
+        task = asyncio.create_task(w.run())
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if reports:
+                break
+        task.cancel()
+
+    def boom(*a, **k):
+        raise RuntimeError("rtl_433 crashed")
+
+    monkeypatch.setattr(attr, "decode_cs16", boom)
+    await run(set())
+    await run({"silverspring"})
+    assert reports == [("b1", "not_attempted", "no_decoder"), ("b1", "failed", "error")]

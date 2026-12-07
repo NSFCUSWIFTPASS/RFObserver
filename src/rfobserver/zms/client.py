@@ -3,11 +3,25 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class SubmitResult:
+    """Outcome of a DST POST; truthy when accepted."""
+
+    ok: bool
+    status: int | None = None  # HTTP status; None when the request never completed
+    id: str | None = None  # the created observation's id (observation POSTs)
+    error: str | None = None  # response body excerpt or transport error
+
+    def __bool__(self) -> bool:
+        return self.ok
 
 
 class ZmsClient:
@@ -128,10 +142,11 @@ class ZmsClient:
     # SigMF archive submission
     # ------------------------------------------------------------------
 
-    async def send_sigmf_archive(self, archive_bytes: bytes, *, gzip: bool = False) -> bool:
+    async def send_sigmf_archive(self, archive_bytes: bytes, *, gzip: bool = False) -> SubmitResult:
         """Upload a SigMF tar(.gz) archive to DST.
 
-        Returns True on success (HTTP 200/201).
+        Accepted on HTTP 200/201; the result carries the observation id DST
+        returns, which burst annotations are posted against.
         """
         headers: dict[str, str] = {
             "Content-Type": "application/sigmf-archive",
@@ -151,15 +166,38 @@ class ZmsClient:
                 if self._connection_state != "up":
                     self._connection_state = "up"
                     logger.info("ZMS DST connection restored")
-            else:
-                logger.warning("DST rejected SigMF: %d %s", r.status_code, r.text[:200])
-            return ok
+                return SubmitResult(True, r.status_code, _response_id(r))
+            logger.warning("DST rejected SigMF: %d %s", r.status_code, r.text[:200])
+            return SubmitResult(False, r.status_code, error=r.text[:200])
         except httpx.HTTPError as exc:
             logger.error("DST SigMF POST failed: %s", exc)
             if self._connection_state != "down":
                 self._connection_state = "down"
                 logger.warning("ZMS DST connection lost")
-            return False
+            return SubmitResult(False, error=str(exc) or type(exc).__name__)
+
+    # ------------------------------------------------------------------
+    # Annotations
+    # ------------------------------------------------------------------
+
+    async def post_annotations(
+        self, observation_id: str, annotations: list[dict[str, Any]]
+    ) -> SubmitResult:
+        """Create annotations on one observation in a single transaction
+        (``POST /observations/{id}/annotations``): DST stores all of them
+        (201) or none (400 for any invalid item, 404 for an unknown
+        observation)."""
+        try:
+            r = await self._client.post(
+                f"{self._dst_http}/observations/{observation_id}/annotations",
+                json={"annotations": annotations},
+                headers=self._headers(),
+            )
+        except httpx.HTTPError as exc:
+            return SubmitResult(False, error=str(exc) or type(exc).__name__)
+        if r.status_code in (200, 201):
+            return SubmitResult(True, r.status_code)
+        return SubmitResult(False, r.status_code, error=r.text[:200])
 
     # ------------------------------------------------------------------
     # Monitor info
@@ -186,3 +224,13 @@ class ZmsClient:
 
     async def close(self) -> None:
         await self._client.aclose()
+
+
+def _response_id(r: httpx.Response) -> str | None:
+    """The ``id`` of a JSON response body, if there is one."""
+    try:
+        body = r.json()
+    except ValueError:
+        return None
+    rid = body.get("id") if isinstance(body, dict) else None
+    return str(rid) if rid is not None else None

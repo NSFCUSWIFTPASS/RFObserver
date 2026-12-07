@@ -361,6 +361,19 @@ class AppSettings(BaseSettings):
     # TRIGGER_THRESHOLD_DB) goes out with interference=true and the flag is
     # stored on its averaged window. None turns the check off.
     ZMS_INTERFERENCE_THRESHOLD_DB: float | None = None
+    # Burst annotations on the observations (needs ZMS submission on): each
+    # burst once, on its window's observation, when its attribution outcome is
+    # known or ZMS_ATTRIBUTION_TIMEOUT_SEC passed. An observation's bursts go in
+    # one POST at ZMS_ANNOTATION_BATCH, or ZMS_ANNOTATION_FLUSH_SEC after the
+    # first was ready. At most ZMS_ANNOTATION_QUEUE_MAX wait; the oldest go first.
+    ZMS_ANNOTATIONS_ENABLED: bool = False
+    ZMS_ANNOTATION_BATCH: int = Field(default=20, ge=1, le=1000)
+    ZMS_ANNOTATION_FLUSH_SEC: float = Field(default=0.5, gt=0.0, le=60.0)
+    ZMS_ATTRIBUTION_TIMEOUT_SEC: float = Field(default=10.0, gt=0.0, le=300.0)
+    ZMS_ANNOTATION_QUEUE_MAX: int = Field(default=10000, ge=1, le=1_000_000)
+    # Only bursts one of these attribution decoders recognised are sent (names
+    # as in ATTRIBUTION_DECODERS); every other burst is left out.
+    ZMS_ANNOTATION_DECODERS: str = "silverspring,rfid"
 
     # rf-db (optional): every averaged window's stats go to the Grafana
     # Postgres on node1.

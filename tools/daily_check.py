@@ -25,8 +25,9 @@ ssm-tx runs standalone (--no-zms), unless --grant-id names an OpenZMS grant the
 caller holds: then it stays under the grant's power limit and stops if the grant
 is revoked. --sim runs ssm-tx without the radio and schedules and checks no
 sensors. The last line printed is DAILY_CHECK_RESULT and a JSON summary: each
-sensor's score (with its tone and SSM levels) and the preflight (each sensor's
-version, tuning, clock offset and problems; in sim too).
+sensor's score (with its tone and SSM levels), the preflight (each sensor's
+version, tuning, clock offset and problems; in sim too), and what was sent: each
+tone step's and SSM epoch's TX gain and the EIRP ssm-tx takes it for.
 
 usage (the lab: fleet and sensor on .177, ssm-tx on nano-super):
   python3 tools/daily_check.py --fleet http://192.168.97.177:8888 \\
@@ -627,6 +628,19 @@ def print_summary(ok: bool, args: argparse.Namespace, **fields: Any) -> None:
     print(RESULT_PREFIX + json.dumps(summary, default=str), flush=True)
 
 
+def sent_summary(steps: list[dict[str, Any]], ssm_gains: list[float]) -> dict[str, Any]:
+    """What was sent, in the result line: each tone step's and SSM epoch's TX
+    gain, and the EIRP ssm-tx takes it for (gain - 81.8; not measured). The
+    tone steps are set in dBm, the SSM epochs in gain."""
+    tone_dbm = [s["power_dbm"] for s in steps]
+    return {
+        "tone_gains_db": [round(p - EIRP_AT_ZERO_GAIN, 2) for p in tone_dbm],
+        "tone_powers_dbm": tone_dbm,
+        "ssm_gains_db": list(ssm_gains),
+        "ssm_powers_dbm": [round(g + EIRP_AT_ZERO_GAIN, 2) for g in ssm_gains],
+    }
+
+
 def sensor_summary(r: dict[str, Any]) -> dict[str, Any]:
     """One sensor in the result line. After its score, what a caller needs to
     show it and follow it day to day: the tone steps sent, each step's level
@@ -916,6 +930,7 @@ def main() -> int:
         tx_ok=tx_ok,
         tones_rc=tones["rc"],
         epochs_rc=[ep["rc"] for ep in epochs],
+        **sent_summary(steps, args.ssm_gains),
         sensors=[sensor_summary(r) for r in results],
         preflight=sensors,
         report=args.report,

@@ -34,6 +34,8 @@ async def test_drain_burst_results_survives_db_error():
     import asyncio as _a
 
     proc._burst_result_queue = _a.Queue()
+    proc._zms_monitor = None
+    proc._attrib_worker = None
     now = datetime.now(timezone.utc)
     burst = BurstFingerprint(
         start_time=now,

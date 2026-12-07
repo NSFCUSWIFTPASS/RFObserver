@@ -200,3 +200,17 @@ async def test_a_build_failure_sets_a_readable_disabled_reason(tmp_path, monkeyp
     assert st["enabled"] is False
     assert "could not start" in st["disabled_reason"]
     assert "not writable" in st["disabled_reason"]
+
+
+def test_peak_snr_is_set_on_every_burst_without_isolation():
+    from types import SimpleNamespace
+
+    from rfobserver.pipeline.streaming import _set_peak_snr
+
+    noise = np.full(11, -90.0)
+    det = SimpleNamespace(noise_floor_per_bin=noise, noise_floor_db=-80.0)
+    detector = SimpleNamespace(last_detection=det, _center_freq_hz=915e6)
+    grid = SimpleNamespace(freq_axis=np.linspace(-5e5, 5e5, 11))
+    bursts = [_b(915e6), _b(915e6 + 1e5)]
+    _set_peak_snr(detector, grid, bursts)
+    assert [b.peak_snr_db for b in bursts] == [50.0, 50.0]

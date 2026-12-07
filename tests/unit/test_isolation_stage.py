@@ -936,3 +936,57 @@ def test_gate_reads_the_cap_through_the_callable(tmp_path):
     cap["n"] = 3  # same window: one more fits
     out = st.process_batch(IsolationBatch([_no_pos(_cand(9, 40))], 915e6, FS, ring))
     assert len(out) == 1
+
+
+def _reporting_stage(tmp_path, **kw):
+    reports: list[tuple[str, str, str | None]] = []
+    st = IsolationStage(
+        _settings(**kw),
+        archive=None,
+        module_feed=None,
+        attribution_handoff=lambda item: None,
+        clock=_Clock(),
+        on_burst_outcome=lambda bid, status, reason: reports.append((bid, status, reason)),
+    )
+    return st, reports
+
+
+def test_the_gate_reports_why_each_burst_was_left_out(tmp_path):
+    st, reports = _reporting_stage(tmp_path, ISOLATION_MAX_PER_SEC=1, ISOLATION_COPY_DB=15.0)
+    cands = [
+        _cand(0, 50),  # picked
+        _cand(1, 30),  # 20 dB down, same timing: a copy
+        _cand(2, 5, 100_000, 110_000),  # under ISOLATION_SNR_DB
+        _cand(3, 40, 200_000, 210_000),  # over the 1/s budget
+    ]
+    st.process_batch(IsolationBatch(cands, 915e6, FS, RingSource(_ring())))
+    assert sorted(reports) == [
+        ("b1", "not_attempted", "copy"),
+        ("b2", "not_attempted", "below_snr"),
+        ("b3", "not_attempted", "rate_limited"),
+    ]
+
+
+def test_a_full_queue_and_failed_isolation_are_reported(tmp_path, monkeypatch):
+    import rfobserver.pipeline.isolation as iso_mod
+
+    st, reports = _reporting_stage(tmp_path)
+
+    def b(i):
+        return IsolationBatch([_cand(i, 30)], 915e6, FS, RingSource(_ring(1000)))
+
+    assert st.submit(b(0)) and st.submit(b(1))
+    assert not st.submit(b(2))
+    assert reports == [("b2", "not_attempted", "queue_full")]
+
+    reports.clear()
+    monkeypatch.setattr(iso_mod, "isolate_samples", lambda *a, **k: 1 / 0)
+    st.process_batch(IsolationBatch([_cand(5, 30)], 915e6, FS, RingSource(_ring())))
+    # Positions past the ring's end: expired, not attempted.
+    st.process_batch(
+        IsolationBatch([_cand(6, 30, 900_000, 910_000)], 915e6, FS, RingSource(_ring()))
+    )
+    assert reports == [
+        ("b5", "not_attempted", "error"),
+        ("b6", "not_attempted", "iq_expired"),
+    ]

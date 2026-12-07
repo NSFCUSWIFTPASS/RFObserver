@@ -1566,3 +1566,15 @@ def test_dashboard_embeds_configs_and_prefs(settings):
 
 def test_dashboard_without_a_database_embeds_an_empty_boot(client):
     assert '<script type="application/json" id="avg-boot">{}</script>' in client.get("/").text
+
+
+def test_zms_status_carries_the_annotation_counters(client_with_processor):
+    from rfobserver.zms.annotations import AnnotationSender
+
+    client, settings, processor = client_with_processor
+    processor._zms_monitor = None
+    processor._annotations = AnnotationSender(settings, post=None)  # type: ignore[arg-type]
+    processor._annotations.counts["sent"] = 7
+    ann = client.get("/api/zms/status").json()["annotations"]
+    assert ann["enabled"] is False
+    assert ann["sent"] == 7 and ann["pending"] == 0 and ann["dropped_batch_error"] == 0

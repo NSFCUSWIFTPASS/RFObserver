@@ -20,7 +20,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
-from rfobserver.zms.client import ZmsClient
+from rfobserver.zms.client import SubmitResult, ZmsClient
 from rfobserver.zms.sigmf_formatter import create_sigmf_archive
 
 if TYPE_CHECKING:
@@ -284,7 +284,7 @@ class ZmsMonitor:
         violations: list[bool] | None = None,
         interference: bool = False,
         zones: list[dict[str, Any]] | None = None,
-    ) -> bool:
+    ) -> SubmitResult:
         """Format and submit a processed capture as a SigMF observation.
 
         Args:
@@ -296,7 +296,7 @@ class ZmsMonitor:
             zones: Optional frequency zone definitions.
 
         Returns:
-            True if the DST accepted the observation.
+            The DST result: truthy when accepted, with the observation id.
         """
         meta = envelope.metadata
         stats = envelope.statistics
@@ -346,3 +346,9 @@ class ZmsMonitor:
         if ok:
             self._message_count += 1
         return ok
+
+    async def post_annotations(
+        self, observation_id: str, annotations: list[dict[str, Any]]
+    ) -> SubmitResult:
+        """Create annotations on an observation this monitor submitted."""
+        return await self._client.post_annotations(observation_id, annotations)

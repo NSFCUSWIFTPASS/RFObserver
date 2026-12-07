@@ -15,6 +15,7 @@ from rfobserver.models import (
     ProcessedDataEnvelope,
     PSDData,
 )
+from rfobserver.zms.client import SubmitResult
 from rfobserver.zms.monitor import ZmsMonitor
 
 
@@ -61,25 +62,29 @@ def envelope():
 class TestZmsMonitor:
     @pytest.mark.asyncio
     async def test_submit_observation_success(self, monitor, envelope):
-        monitor._client.send_sigmf_archive = AsyncMock(return_value=True)
+        monitor._client.send_sigmf_archive = AsyncMock(
+            return_value=SubmitResult(True, 201, "obs-1")
+        )
         ok = await monitor.submit_observation(envelope)
-        assert ok is True
+        assert ok and ok.id == "obs-1"
         assert monitor.message_count == 1
         monitor._client.send_sigmf_archive.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_submit_observation_failure(self, monitor, envelope):
-        monitor._client.send_sigmf_archive = AsyncMock(return_value=False)
+        monitor._client.send_sigmf_archive = AsyncMock(return_value=SubmitResult(False, 400))
         ok = await monitor.submit_observation(envelope)
-        assert ok is False
+        assert not ok
         assert monitor.message_count == 0
 
     @pytest.mark.asyncio
     async def test_submit_with_custom_kurtosis(self, monitor, envelope):
-        monitor._client.send_sigmf_archive = AsyncMock(return_value=True)
+        monitor._client.send_sigmf_archive = AsyncMock(
+            return_value=SubmitResult(True, 201, "obs-1")
+        )
         kurtosis = [1.0] * 8
         ok = await monitor.submit_observation(envelope, kurtosis_per_bin=kurtosis)
-        assert ok is True
+        assert ok
 
     @pytest.mark.asyncio
     async def test_start_sets_running(self, monitor):

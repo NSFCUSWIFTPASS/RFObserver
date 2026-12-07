@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from rfobserver.capture.buffer import CircularBuffer
     from rfobserver.config import AppSettings
     from rfobserver.models import BurstFingerprint
-    from rfobserver.pipeline.attribution import AttributionResult
+    from rfobserver.pipeline.attribution import AttributionResult, BurstOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -154,8 +154,11 @@ class IsolationStage:
         archive_subdir: str | None = None,
         clock: Callable[[], float] = time.monotonic,
         max_per_sec: Callable[[], int] | None = None,
+        on_burst_outcome: BurstOutcome | None = None,
     ) -> None:
         self._s = settings
+        # Told why each burst that will not reach the decoders was left out.
+        self._on_burst_outcome = on_burst_outcome
         # The per-second budget, read per batch (high-sensitivity mode raises
         # it); ISOLATION_MAX_PER_SEC when not given.
         self._max_per_sec = max_per_sec or (lambda: int(settings.ISOLATION_MAX_PER_SEC))
@@ -182,6 +185,16 @@ class IsolationStage:
         self._window_long = 0  # picks charged to ISOLATION_LONG_MAX_PER_SEC
         self.stats = IsolationStats()
 
+    def _not_attempted(self, cands: list[BurstCandidate], reason: str) -> None:
+        if self._on_burst_outcome is None:
+            return
+        for c in cands:
+            try:
+                self._on_burst_outcome(c.burst.burst_id, "not_attempted", reason)
+            except Exception:
+                logger.exception("Burst outcome report failed")
+                return
+
     # -- producer side (burst thread / sweep loop): never blocks --
 
     def submit(self, batch: IsolationBatch) -> bool:
@@ -190,15 +203,18 @@ class IsolationStage:
             self.stats.count("received", n)
             if self._stop_event.is_set():
                 self.stats.count("queue_full", n)
+                self._not_attempted(batch.candidates, "queue_full")
                 return False
             whole = isinstance(batch.source, WholeCaptureSource)
             if whole and self._whole_pending >= MAX_WHOLE_CAPTURE_BATCHES:
                 self.stats.count("queue_full", n)
+                self._not_attempted(batch.candidates, "queue_full")
                 return False
             try:
                 self._queue.put_nowait(batch)
             except queue.Full:
                 self.stats.count("queue_full", n)
+                self._not_attempted(batch.candidates, "queue_full")
                 return False
             if whole:
                 self._whole_pending += 1
@@ -282,6 +298,8 @@ class IsolationStage:
                 self.process_batch(batch)
             except Exception:
                 logger.exception("Isolation batch failed")
+                # Bursts already reported keep their first outcome.
+                self._not_attempted(batch.candidates, "error")
             finally:
                 self._release(batch)
                 self._queue.task_done()
@@ -301,6 +319,7 @@ class IsolationStage:
                 continue
             self._release(batch)
             self.stats.count("queue_full", len(batch.candidates))
+            self._not_attempted(batch.candidates, "queue_full")
 
     def _gate(self, cands: list[BurstCandidate], sample_rate_hz: float) -> list[BurstCandidate]:
         """SNR gate, then cap to ISOLATION_MAX_PER_SEC, strongest first. Bursts
@@ -346,6 +365,15 @@ class IsolationStage:
         gated_out = len(cands) - len(picked)
         if gated_out:
             self.stats.count("gated_out", gated_out)
+            if self._on_burst_outcome is not None:
+                kept = {id(c) for c in picked}
+                left: dict[str, list[BurstCandidate]] = {}
+                for c in cands:
+                    if id(c) not in kept:
+                        reason = _gate_reason(c, s.ISOLATION_SNR_DB, copies)
+                        left.setdefault(reason, []).append(c)
+                for reason, group in left.items():
+                    self._not_attempted(group, reason)
         return picked
 
     def process_batch(self, batch: IsolationBatch) -> list[tuple[str, str]]:
@@ -356,6 +384,8 @@ class IsolationStage:
             state = self._one(work, batch, expiries)
             self.stats.count(state)
             out.append((work.cand.burst.burst_id, state))
+            if state in ("iq_expired", "error"):
+                self._not_attempted([work.cand], state)
         self._log_expiries(expiries)
         return out
 
@@ -554,6 +584,7 @@ class IsolationStage:
             except Exception:
                 logger.exception("Attribution handoff failed for burst %s", b.burst_id)
                 self.stats.count("handoff_error")
+                self._not_attempted([cand], "error")
         return "too_long" if iso.truncated else "isolated"
 
 
@@ -588,6 +619,7 @@ def build_isolation(
     replay_source: str | None,
     on_label: Callable[[AttributionResult], None] | None,
     max_per_sec: Callable[[], int] | None = None,
+    on_burst_outcome: BurstOutcome | None = None,
 ) -> tuple[IsolationStage | None, AttributionWorker | None, str | None]:
     """Build the stage (and the attribution worker when attribution is on).
 
@@ -622,7 +654,13 @@ def build_isolation(
             sinks.append(db_sink(database))
         if on_label is not None:
             sinks.append(_make_label_sink(on_label))
-        q = StrongestQueue(maxsize=max(1, settings.ISOLATION_QUEUE_MAX))
+        report = on_burst_outcome
+        q = StrongestQueue(
+            maxsize=max(1, settings.ISOLATION_QUEUE_MAX),
+            on_evict=(lambda bid: report(bid, "not_attempted", "queue_full"))
+            if report is not None
+            else None,
+        )
         handoff = _make_attribution_handoff(q, loop)
 
     stage = IsolationStage(
@@ -633,6 +671,7 @@ def build_isolation(
         refuse_saving=refuse_saving,
         archive_subdir=subdir,
         max_per_sec=max_per_sec,
+        on_burst_outcome=on_burst_outcome,
     )
 
     worker: AttributionWorker | None = None
@@ -644,6 +683,7 @@ def build_isolation(
             sinks=sinks,
             on_outcome=lambda outcome: stage.stats.count(f"attr_{outcome}"),
             decoders=lambda: enabled_decoders(settings),
+            on_burst_outcome=on_burst_outcome,
         )
     return stage, worker, rtl_status
 
@@ -685,6 +725,16 @@ def _copies(cands: list[BurstCandidate], min_db: float, sample_rate_hz: float) -
                 out.add(id(c))
                 break
     return out
+
+
+def _gate_reason(c: BurstCandidate, snr_db: float, copies: set[int]) -> str:
+    """Why the gate left a burst out: under the SNR floor, a copy of a
+    stronger burst, or over the per-second budget."""
+    if c.snr_db < snr_db:
+        return "below_snr"
+    if id(c) in copies:
+        return "copy"
+    return "rate_limited"
 
 
 def _length_sec(c: BurstCandidate, sample_rate_hz: float) -> float:

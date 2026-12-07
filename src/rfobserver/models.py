@@ -81,6 +81,9 @@ class BurstFingerprint(BaseModel):
     peak_freq_hz: float = 0.0
     bandwidth_hz: float
     peak_power_db: float
+    # Peak power over the detector's per-bin noise floor at the peak bin, dB
+    # (set by the streaming burst thread; None where not computed).
+    peak_snr_db: float | None = None
     duration_ms: float = 0.0
     detection_timestamp: datetime = Field(default_factory=datetime.utcnow)
     # Absolute stream sample range [start_sample, stop_sample) in the streaming

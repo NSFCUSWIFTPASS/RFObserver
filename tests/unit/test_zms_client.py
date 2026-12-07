@@ -59,12 +59,14 @@ class TestZmsClient:
     @pytest.mark.asyncio
     async def test_send_sigmf_archive_success(self, client):
         async def mock_post(url, **kw):
-            return httpx.Response(201, request=httpx.Request("POST", url))
+            return httpx.Response(
+                201, json={"id": "obs-9", "monitor_id": "mon-1"}, request=httpx.Request("POST", url)
+            )
 
         client._client = AsyncMock()
         client._client.post = mock_post
         ok = await client.send_sigmf_archive(b"\x00" * 100)
-        assert ok is True
+        assert ok and ok.status == 201 and ok.id == "obs-9"
         assert client.connection_state == "up"
 
     @pytest.mark.asyncio
@@ -75,7 +77,45 @@ class TestZmsClient:
         client._client = AsyncMock()
         client._client.post = mock_post
         ok = await client.send_sigmf_archive(b"\x00")
-        assert ok is False
+        assert not ok and ok.status == 400 and ok.id is None and ok.error == "bad request"
+
+    @pytest.mark.asyncio
+    async def test_send_sigmf_archive_transport_error(self, client):
+        async def mock_post(url, **kw):
+            raise httpx.ConnectError("refused")
+
+        client._client = AsyncMock()
+        client._client.post = mock_post
+        ok = await client.send_sigmf_archive(b"\x00")
+        assert not ok and ok.status is None and ok.error == "refused"
+
+    @pytest.mark.asyncio
+    async def test_post_annotations_sends_one_batch_to_the_observation(self, client):
+        seen = {}
+
+        async def mock_post(url, **kw):
+            seen["url"], seen["json"], seen["headers"] = url, kw["json"], kw["headers"]
+            return httpx.Response(201, json={"annotations": []}, request=httpx.Request("POST", url))
+
+        client._client = AsyncMock()
+        client._client.post = mock_post
+        anns = [{"type": "rfobs-burst"}, {"type": "rfobs-burst"}]
+        r = await client.post_annotations("obs-9", anns)
+        assert r and r.status == 201
+        assert seen["url"] == "http://dst.test/observations/obs-9/annotations"
+        assert seen["json"] == {"annotations": anns}
+        assert seen["headers"]["X-Api-Token"] == "tok-123"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [400, 404, 500])
+    async def test_post_annotations_reports_the_status_on_rejection(self, client, status):
+        async def mock_post(url, **kw):
+            return httpx.Response(status, text="nope", request=httpx.Request("POST", url))
+
+        client._client = AsyncMock()
+        client._client.post = mock_post
+        r = await client.post_annotations("obs-9", [{"type": "x"}])
+        assert not r and r.status == status and r.error == "nope"
 
     @pytest.mark.asyncio
     async def test_close(self, client):

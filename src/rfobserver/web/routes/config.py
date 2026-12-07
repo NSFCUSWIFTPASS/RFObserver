@@ -172,6 +172,12 @@ async def apply_config(request: Request) -> dict[str, Any]:
         "zms_monitor_name": ("ZMS_MONITOR_NAME", str),
         # Read for every averaged window, so no reconfigure.
         "zms_interference_threshold_db": ("ZMS_INTERFERENCE_THRESHOLD_DB", float),
+        # Read on every use by the annotation sender, so no reconfigure.
+        "zms_annotations_enabled": ("ZMS_ANNOTATIONS_ENABLED", _to_bool),
+        "zms_annotation_batch": ("ZMS_ANNOTATION_BATCH", int),
+        "zms_annotation_flush_sec": ("ZMS_ANNOTATION_FLUSH_SEC", float),
+        "zms_attribution_timeout_sec": ("ZMS_ATTRIBUTION_TIMEOUT_SEC", float),
+        "zms_annotation_queue_max": ("ZMS_ANNOTATION_QUEUE_MAX", int),
     }
 
     # Tokens are SecretStr and use a "(unchanged)" placeholder in the UI;

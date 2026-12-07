@@ -32,3 +32,12 @@ async def test_get_returns_strongest_first():
         q.put_nowait(_item(p, tag))
     first = await asyncio.wait_for(q.get(), timeout=1.0)
     assert first.burst_id == "b"  # -20 is strongest
+
+
+def test_dropped_and_evicted_items_are_reported():
+    evicted: list[str] = []
+    q = StrongestQueue(maxsize=1, on_evict=evicted.append)
+    q.put_nowait(_item(-50.0, "a"))
+    q.put_nowait(_item(-30.0, "b"))  # evicts a
+    q.put_nowait(_item(-99.0, "c"))  # dropped itself
+    assert evicted == ["a", "c"]

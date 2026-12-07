@@ -1,7 +1,7 @@
 # Bursts and attribution as OpenZMS annotations
 
-Status: revised 2026-12-07 against the real endpoint (zms-dst e46638a), approved for
-implementation. First drafted 2026-10-20. Supersedes the 2026-10-18 draft ("Bursts and
+Status: revised 2026-12-07 against the real endpoint (zms-dst e46638a) and implemented the
+same day on `feat/zms-burst-annotations`. First drafted 2026-10-20. Supersedes the 2026-10-18 draft ("Bursts and
 attribution in ZMS observations"), which embedded bursts in the SigMF metadata
 (`rfobs:bursts`) and left the timing open.
 
@@ -177,8 +177,9 @@ would dominate. They stay in the sensor's database.
    monitor, fed by the streaming processor (detections, outcomes, attribution results,
    observation results). `ZmsClient.post_annotations(observation_id, annotations)` makes the
    call.
-6. **Status.** `/api/zms/status` gains the sender's counters (sent, batches, dropped by
-   reason, pending).
+6. **Status.** `/api/zms/status` gains an `annotations` block: `enabled`, `sent`, `batches`,
+   `retries`, `timeouts`, `dropped_no_observation`, `dropped_no_window`,
+   `dropped_batch_error`, `dropped_queue_full`, `pending`, `last_error`.
 
 ## Error handling
 

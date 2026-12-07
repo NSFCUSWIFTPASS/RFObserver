@@ -980,7 +980,10 @@ async def test_the_envelope_is_timed_at_the_window_start(tmp_path):
 
 @pytest.mark.asyncio
 async def test_an_accepted_observation_id_is_stored_and_its_bursts_annotated(tmp_path):
+    import json
+
     from rfobserver.models import BurstFingerprint
+    from rfobserver.pipeline.attribution import AttributionItem, AttributionResult
     from rfobserver.zms.client import SubmitResult
 
     proc, db = _proc(tmp_path)
@@ -1001,8 +1004,12 @@ async def test_an_accepted_observation_id_is_stored_and_its_bursts_annotated(tmp
         peak_power_db=-40.0,
         peak_snr_db=30.0,
     )
+    proc._attrib_worker = MagicMock()  # attribution on
     await proc._burst_result_queue.put(([burst], 2_437_000_000, None))
     await proc._drain_burst_results()
+    item = AttributionItem("b1", b"", 1_600_000, [], -40.0)
+    frames = json.dumps({"decoded": True, "at": "x", "frames": [{"model": "RFID-Reader"}]})
+    proc._add_label(AttributionResult(item, "RFID-Reader", None, frames, "decoded"))
     await proc._publish_processed(
         [-80.0, -70.0, -60.0, -50.0], _result(), _stats(), start_time=_T0, duration_sec=0.5
     )
@@ -1020,7 +1027,7 @@ async def test_an_accepted_observation_id_is_stored_and_its_bursts_annotated(tmp
     oid, anns = proc._zms_monitor.post_annotations.await_args.args
     assert oid == "obs-7"
     assert [a["value"]["burst_id"] for a in anns] == ["b1"]
-    assert anns[0]["value"]["attribution"]["status"] == "disabled"
+    assert anns[0]["name"] == "RFID-Reader"
 
 
 @pytest.mark.asyncio

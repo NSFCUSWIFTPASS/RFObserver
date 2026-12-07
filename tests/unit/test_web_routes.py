@@ -376,6 +376,20 @@ class TestConfigApply:
         assert "bogus" in resp.json()["detail"]
         assert before == settings.ATTRIBUTION_DECODERS
 
+    def test_apply_annotation_decoders_is_live_normalized_and_checked(
+        self, client_with_processor, monkeypatch, tmp_path
+    ):
+        monkeypatch.chdir(tmp_path)  # the apply writes .env in the working directory
+        client, settings, processor = client_with_processor
+        assert settings.ZMS_ANNOTATION_DECODERS == "silverspring,rfid"
+        resp = client.post("/config/apply", json={"zms_annotation_decoders": " RFID,ssm "})
+        assert resp.status_code == 200
+        assert settings.ZMS_ANNOTATION_DECODERS == "ssm,rfid"
+        processor.reconfigure.assert_not_called()  # the sender reads it per burst
+        resp = client.post("/config/apply", json={"zms_annotation_decoders": "rfid,bogus"})
+        assert resp.status_code == 400 and "bogus" in resp.json()["detail"]
+        assert settings.ZMS_ANNOTATION_DECODERS == "ssm,rfid"
+
     def test_apply_interference_threshold_is_live_and_clearable(
         self, client_with_processor, monkeypatch, tmp_path
     ):

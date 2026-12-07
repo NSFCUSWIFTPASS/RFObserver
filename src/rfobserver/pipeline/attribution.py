@@ -60,7 +60,7 @@ def _pass_decoder(extra: list[str]) -> str:
     return "rtl433"
 
 
-def _model_decoder(model: str | None) -> str:
+def model_decoder(model: str | None) -> str:
     """Which decoder a decoded model name belongs to."""
     return {
         "SSM": "ssm",
@@ -72,7 +72,7 @@ def _model_decoder(model: str | None) -> str:
 
 
 def _enabled_frames(frames: Iterable[dict], enabled: frozenset[str]) -> list[dict]:
-    return [f for f in frames if _model_decoder(f.get("model")) in enabled]
+    return [f for f in frames if model_decoder(f.get("model")) in enabled]
 
 
 def find_rtl433(override: str | None = None) -> str | None:

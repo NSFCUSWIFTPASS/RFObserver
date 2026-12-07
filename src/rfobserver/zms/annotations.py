@@ -1,8 +1,10 @@
 """Burst annotations on OpenZMS observations.
 
-Every burst detected while annotations are on goes to OpenZMS once, as a
-native annotation on the observation of the averaged window it started in,
-when its attribution outcome is known (or the attribution timeout passed).
+Every burst detected while annotations are on that one of the
+``ZMS_ANNOTATION_DECODERS`` decoders recognised goes to OpenZMS once, as a
+native annotation on the observation of the averaged window it started in.
+A burst waits for its attribution outcome (or the attribution timeout); the
+rest are counted as filtered and not sent.
 Bursts are batched per observation: one POST when ``ZMS_ANNOTATION_BATCH`` of
 an observation's bursts are ready, or ``ZMS_ANNOTATION_FLUSH_SEC`` after the
 first one became ready. Everything here runs on the event loop.
@@ -20,6 +22,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
+
+from rfobserver.pipeline.attribution import model_decoder, parse_decoders
 
 if TYPE_CHECKING:
     from rfobserver.models import BurstFingerprint
@@ -315,9 +319,21 @@ class AnnotationSender:
             return False
         return w.start <= _utc(b.burst.start_time) < w.end
 
+    def _wanted(self, b: _Burst) -> bool:
+        """Only bursts a ZMS_ANNOTATION_DECODERS decoder recognised are sent."""
+        a = b.attribution or {}
+        if a.get("status") != "decoded":
+            return False
+        return model_decoder(a.get("model")) in parse_decoders(self._s.ZMS_ANNOTATION_DECODERS)
+
     def _advance(self, b: _Burst) -> None:
         """Move a final burst on as far as its window allows."""
-        if b.gone or not b.final or b.window is None:
+        if b.gone or not b.final:
+            return
+        if not self._wanted(b):
+            self._drop(b, "filtered")
+            return
+        if b.window is None:
             return
         w = b.window
         if w.state == "pending":
@@ -438,6 +454,7 @@ class AnnotationSender:
                 "batches",
                 "retries",
                 "timeouts",
+                "filtered",
                 "dropped_no_observation",
                 "dropped_no_window",
                 "dropped_batch_error",

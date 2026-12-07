@@ -178,6 +178,7 @@ async def apply_config(request: Request) -> dict[str, Any]:
         "zms_annotation_flush_sec": ("ZMS_ANNOTATION_FLUSH_SEC", float),
         "zms_attribution_timeout_sec": ("ZMS_ATTRIBUTION_TIMEOUT_SEC", float),
         "zms_annotation_queue_max": ("ZMS_ANNOTATION_QUEUE_MAX", int),
+        "zms_annotation_decoders": ("ZMS_ANNOTATION_DECODERS", str),
     }
 
     # Tokens are SecretStr and use a "(unchanged)" placeholder in the UI;
@@ -263,7 +264,7 @@ async def apply_config(request: Request) -> dict[str, Any]:
                     detail=f"Bandwidth is in Hz: {new_val} Hz is too low (e.g. 250e3, 56e6)",
                 )
 
-        if attr == "ATTRIBUTION_DECODERS" and isinstance(new_val, str):
+        if attr in ("ATTRIBUTION_DECODERS", "ZMS_ANNOTATION_DECODERS") and isinstance(new_val, str):
             names = [n.strip().lower() for n in new_val.split(",") if n.strip()]
             unknown = [n for n in names if n not in ALL_DECODERS]
             if unknown:

@@ -156,6 +156,22 @@ def test_attribution_off_is_disabled_with_everything_else_null():
 # -- the sender --
 
 
+def _decoded(s, i, offset=0.1, model="SilverSpring-Mesh"):
+    """A burst the decoders recognised as ``model``."""
+    s.burst_detected(_burst(i, offset), CENTER, attribution_enabled=True, decoders=DECODERS)
+    s.attribution_result(_result(f"b{i}", "decoded", model))
+
+
+def _sent_ids(post):
+    return sorted(a["value"]["burst_id"] for _, anns in post.calls for a in anns)
+
+
+async def _flush(s, clock):
+    clock.t += 0.5
+    s.tick()
+    await _settle()
+
+
 async def test_a_burst_waits_for_its_outcome_then_goes_on_its_window_observation():
     s, post, clock = _sender()
     w = s.window_closed(T0, 1.0, CENTER)
@@ -165,13 +181,39 @@ async def test_a_burst_waits_for_its_outcome_then_goes_on_its_window_observation
     s.tick()
     await _settle()
     assert post.calls == []  # not final yet
-    s.attribution_result(_result("b1", "decoded", "SSM"))
-    clock.t += 0.5
-    s.tick()
-    await _settle()
+    s.attribution_result(_result("b1", "decoded", "SilverSpring-Mesh"))
+    await _flush(s, clock)
     assert [(oid, len(a)) for oid, a in post.calls] == [("obs-1", 1)]
-    assert post.calls[0][1][0]["name"] == "SSM"
+    assert post.calls[0][1][0]["name"] == "SilverSpring-Mesh"
     assert s.status()["sent"] == 1 and s.status()["pending"] == 0
+
+
+async def test_only_silverspring_and_rfid_decodes_are_sent_by_default():
+    s, post, clock = _sender()
+    w = s.window_closed(T0, 1.0, CENTER)
+    s.window_result(w, _accepted())
+    _decoded(s, 1, model="SilverSpring-Mesh")
+    _decoded(s, 2, model="RFID-Reader")
+    _decoded(s, 3, model="SSM")
+    s.burst_detected(_burst(4), CENTER, attribution_enabled=True, decoders=DECODERS)
+    s.attribution_result(_result("b4", "not_decoded"))
+    s.burst_detected(_burst(5), CENTER, attribution_enabled=True, decoders=DECODERS)
+    s.burst_outcome("b5", "not_attempted", "below_snr")
+    s.burst_detected(_burst(6), CENTER, attribution_enabled=False, decoders=None)
+    await _flush(s, clock)
+    assert _sent_ids(post) == ["b1", "b2"]
+    assert s.status()["filtered"] == 4 and s.status()["pending"] == 0
+
+
+async def test_the_decoder_choice_is_read_for_every_burst():
+    s, post, clock = _sender()
+    w = s.window_closed(T0, 1.0, CENTER)
+    s.window_result(w, _accepted())
+    s._s.ZMS_ANNOTATION_DECODERS = "ssm"
+    _decoded(s, 1, model="SilverSpring-Mesh")
+    _decoded(s, 2, model="SSM")
+    await _flush(s, clock)
+    assert _sent_ids(post) == ["b2"]
 
 
 async def test_batches_go_at_the_batch_size_without_waiting_for_the_flush():
@@ -179,15 +221,12 @@ async def test_batches_go_at_the_batch_size_without_waiting_for_the_flush():
     w = s.window_closed(T0, 1.0, CENTER)
     s.window_result(w, _accepted())
     for i in range(45):
-        s.burst_detected(_burst(i), CENTER, attribution_enabled=False, decoders=None)
+        _decoded(s, i)
     await _settle()
     assert [len(a) for _, a in post.calls] == [20, 20]
-    clock.t += 0.5
-    s.tick()
-    await _settle()
+    await _flush(s, clock)
     assert [len(a) for _, a in post.calls] == [20, 20, 5]
-    sent = [a["value"]["burst_id"] for _, anns in post.calls for a in anns]
-    assert sorted(sent) == sorted(f"b{i}" for i in range(45))  # each exactly once
+    assert _sent_ids(post) == sorted(f"b{i}" for i in range(45))  # each exactly once
     assert s.status()["batches"] == 3
 
 
@@ -197,12 +236,10 @@ async def test_one_request_per_observation():
     w2 = s.window_closed(T0 + timedelta(seconds=1), 1.0, CENTER)
     s.window_result(w1, _accepted("obs-1"))
     s.window_result(w2, _accepted("obs-2"))
-    s.burst_detected(_burst(1, 0.2), CENTER, attribution_enabled=False, decoders=None)
-    s.burst_detected(_burst(2, 1.2), CENTER, attribution_enabled=False, decoders=None)
-    s.burst_detected(_burst(3, 0.9), CENTER, attribution_enabled=False, decoders=None)
-    clock.t += 0.5
-    s.tick()
-    await _settle()
+    _decoded(s, 1, 0.2)
+    _decoded(s, 2, 1.2)
+    _decoded(s, 3, 0.9)
+    await _flush(s, clock)
     got = {oid: sorted(a["value"]["burst_id"] for a in anns) for oid, anns in post.calls}
     assert got == {"obs-1": ["b1", "b3"], "obs-2": ["b2"]}
 
@@ -211,75 +248,62 @@ async def test_a_burst_crossing_a_boundary_goes_to_the_window_holding_its_start(
     s, post, clock = _sender()
     b = _burst(1, 0.95)
     b.stop_time = T0 + timedelta(seconds=1.3)
-    s.burst_detected(b, CENTER, attribution_enabled=False, decoders=None)  # before either window
+    s.burst_detected(b, CENTER, attribution_enabled=True, decoders=DECODERS)  # before any window
+    s.attribution_result(_result("b1", "decoded", "RFID-Reader"))
     w1 = s.window_closed(T0, 1.0, CENTER)
     w2 = s.window_closed(T0 + timedelta(seconds=1), 1.0, CENTER)
     s.window_result(w2, _accepted("obs-2"))
     s.window_result(w1, _accepted("obs-1"))
-    clock.t += 0.5
-    s.tick()
-    await _settle()
+    await _flush(s, clock)
     assert [oid for oid, _ in post.calls] == ["obs-1"]
 
 
 async def test_a_rejected_window_drops_its_bursts():
     s, post, clock = _sender()
     w = s.window_closed(T0, 1.0, CENTER)
-    s.burst_detected(_burst(1), CENTER, attribution_enabled=False, decoders=None)
+    _decoded(s, 1)
     s.window_result(w, SubmitResult(False, 400))
-    clock.t += 1.0
-    s.tick()
-    await _settle()
+    await _flush(s, clock)
     assert post.calls == [] and s.status()["dropped_no_observation"] == 1
 
 
-async def test_after_the_timeout_a_burst_goes_as_failed_timeout():
+async def test_a_burst_still_undecoded_at_the_timeout_is_not_sent():
     s, post, clock = _sender(ZMS_ATTRIBUTION_TIMEOUT_SEC=10)
     w = s.window_closed(T0, 1.0, CENTER)
     s.window_result(w, _accepted())
     s.burst_detected(_burst(1), CENTER, attribution_enabled=True, decoders=DECODERS)
     clock.t += 9.9
     s.tick()
-    assert s.status()["timeouts"] == 0
+    assert s.status()["timeouts"] == 0 and s.status()["pending"] == 1
     clock.t += 0.2
     s.tick()
-    clock.t += 0.5
-    s.tick()
-    await _settle()
-    a = post.calls[0][1][0]["value"]["attribution"]
-    assert (a["status"], a["reason"]) == ("failed", "timeout")
-    # A late result does not send the burst a second time.
-    s.attribution_result(_result("b1", "decoded", "SSM"))
-    clock.t += 1.0
-    s.tick()
-    await _settle()
-    assert len(post.calls) == 1
+    st = s.status()
+    assert st["timeouts"] == 1 and st["filtered"] == 1 and st["pending"] == 0
+    # A late result does not bring it back.
+    s.attribution_result(_result("b1", "decoded", "SilverSpring-Mesh"))
+    await _flush(s, clock)
+    assert post.calls == []
 
 
-async def test_an_outcome_that_arrives_before_its_burst_is_kept():
+async def test_a_result_that_arrives_before_its_burst_is_kept():
     s, post, clock = _sender()
     w = s.window_closed(T0, 1.0, CENTER)
     s.window_result(w, _accepted())
-    s.burst_outcome("b1", "not_attempted", "below_snr")
+    s.attribution_result(_result("b1", "decoded", "RFID-Reader"))
     s.burst_detected(_burst(1), CENTER, attribution_enabled=True, decoders=DECODERS)
-    clock.t += 0.5
-    s.tick()
-    await _settle()
-    a = post.calls[0][1][0]["value"]["attribution"]
-    assert (a["status"], a["reason"]) == ("not_attempted", "below_snr")
+    await _flush(s, clock)
+    assert post.calls[0][1][0]["name"] == "RFID-Reader"
 
 
 async def test_the_first_outcome_stands():
     s, post, clock = _sender()
     s.burst_detected(_burst(1), CENTER, attribution_enabled=True, decoders=DECODERS)
     s.burst_outcome("b1", "not_attempted", "queue_full")
-    s.attribution_result(_result("b1", "decoded", "SSM"))
+    s.attribution_result(_result("b1", "decoded", "SilverSpring-Mesh"))
     w = s.window_closed(T0, 1.0, CENTER)
     s.window_result(w, _accepted())
-    clock.t += 0.5
-    s.tick()
-    await _settle()
-    assert post.calls[0][1][0]["value"]["attribution"]["reason"] == "queue_full"
+    await _flush(s, clock)
+    assert post.calls == [] and s.status()["filtered"] == 1
 
 
 async def test_a_failed_batch_is_retried_once_then_dropped():
@@ -287,20 +311,16 @@ async def test_a_failed_batch_is_retried_once_then_dropped():
     s, post, clock = _sender(post)
     w = s.window_closed(T0, 1.0, CENTER)
     s.window_result(w, _accepted())
-    s.burst_detected(_burst(1), CENTER, attribution_enabled=False, decoders=None)
-    clock.t += 0.5
-    s.tick()
-    await _settle()
+    _decoded(s, 1)
+    await _flush(s, clock)
     assert len(post.calls) == 2 and s.status()["sent"] == 1 and s.status()["retries"] == 1
 
     post2 = _Post(SubmitResult(False, 400, error="bad"), SubmitResult(False, 400, error="bad"))
     s, post2, clock = _sender(post2)
     w = s.window_closed(T0, 1.0, CENTER)
     s.window_result(w, _accepted())
-    s.burst_detected(_burst(1), CENTER, attribution_enabled=False, decoders=None)
-    clock.t += 0.5
-    s.tick()
-    await _settle()
+    _decoded(s, 1)
+    await _flush(s, clock)
     assert len(post2.calls) == 2
     st = s.status()
     assert st["sent"] == 0 and st["dropped_batch_error"] == 1 and st["last_error"] == "400: bad"
@@ -310,29 +330,25 @@ async def test_a_404_is_not_retried():
     s, post, clock = _sender(_Post(SubmitResult(False, 404, error="no such observation")))
     w = s.window_closed(T0, 1.0, CENTER)
     s.window_result(w, _accepted())
-    s.burst_detected(_burst(1), CENTER, attribution_enabled=False, decoders=None)
-    clock.t += 0.5
-    s.tick()
-    await _settle()
+    _decoded(s, 1)
+    await _flush(s, clock)
     assert len(post.calls) == 1 and s.status()["dropped_batch_error"] == 1
 
 
 async def test_the_queue_cap_drops_the_oldest_first():
     s, post, clock = _sender(ZMS_ANNOTATION_QUEUE_MAX=3)
     for i in range(5):
-        s.burst_detected(_burst(i), CENTER, attribution_enabled=False, decoders=None)
+        _decoded(s, i)
     assert s.status()["pending"] == 3 and s.status()["dropped_queue_full"] == 2
     w = s.window_closed(T0, 1.0, CENTER)
     s.window_result(w, _accepted())
-    clock.t += 0.5
-    s.tick()
-    await _settle()
-    assert sorted(a["value"]["burst_id"] for a in post.calls[0][1]) == ["b2", "b3", "b4"]
+    await _flush(s, clock)
+    assert _sent_ids(post) == ["b2", "b3", "b4"]
 
 
 async def test_a_burst_no_window_covers_is_dropped_after_a_minute():
     s, post, clock = _sender()
-    s.burst_detected(_burst(1), CENTER, attribution_enabled=False, decoders=None)
+    _decoded(s, 1)
     clock.t += 61.0
     s.tick()
     assert s.status()["dropped_no_window"] == 1 and s.status()["pending"] == 0
@@ -342,8 +358,6 @@ async def test_a_window_at_another_tuning_does_not_take_the_burst():
     s, post, clock = _sender()
     w = s.window_closed(T0, 1.0, 2437e6)
     s.window_result(w, _accepted())
-    s.burst_detected(_burst(1), CENTER, attribution_enabled=False, decoders=None)
-    clock.t += 0.5
-    s.tick()
-    await _settle()
+    _decoded(s, 1)
+    await _flush(s, clock)
     assert post.calls == [] and s.status()["pending"] == 1

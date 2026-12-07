@@ -7,12 +7,16 @@ attribution in ZMS observations"), which embedded bursts in the SigMF metadata
 
 ## Goal
 
-Every burst RFObs detects goes to OpenZMS once, as an annotation on the averaged observation
-of the window it started in, with what is known about it: when and where it was, how strong,
-and what the decoders made of it. Every burst carries an `attribution` object, including
-when attribution is switched off, so a consumer can tell "decoded", "tried, no match", "not
-tried, and why" and "attribution off" apart. The link is the observation's id, not
-timestamps.
+Every burst RFObs attributes to a chosen device type goes to OpenZMS once, as an annotation
+on the averaged observation of the window it started in, with what is known about it: when
+and where it was, how strong, and what the decoder made of it. The link is the observation's
+id, not timestamps.
+
+Revision 2026-12-07 (after implementation): only bursts decoded by one of the
+`ZMS_ANNOTATION_DECODERS` decoders are sent, by default SilverSpring-Mesh and the RFID
+readers. Other bursts (other decoders, not decoded, not attempted, timed out, attribution
+off) are counted as `filtered` and not sent. The `attribution` object below keeps its full
+shape, so widening the choice later needs no change for consumers.
 
 ## The endpoint (zms-dst e46638a, `docs/annotations.md`)
 
@@ -36,7 +40,8 @@ the observation's 201.
 | Decision | Choice |
 |---|---|
 | Transport | Native annotations, one request per observation. Nothing burst-related in the SigMF metadata |
-| When a burst is sent | Once, when final: its attribution outcome is known, or the 10 s timeout passed |
+| Which bursts are sent | Decoded by a `ZMS_ANNOTATION_DECODERS` decoder (default `silverspring,rfid`) |
+| When a burst is sent | Once, when its attribution outcome is known; still undecoded after the 10 s timeout, it is not sent |
 | Batching | Per observation: send when 20 of its bursts are final, or 0.5 s after the first one became sendable |
 | Attribution timeout | 10 s after detection; then sent as `failed` with reason `timeout` |
 | Observation link | The `id` in DST's 201 for the window's observation; also stored on the `avg_windows` row |
@@ -178,7 +183,7 @@ would dominate. They stay in the sensor's database.
    observation results). `ZmsClient.post_annotations(observation_id, annotations)` makes the
    call.
 6. **Status.** `/api/zms/status` gains an `annotations` block: `enabled`, `sent`, `batches`,
-   `retries`, `timeouts`, `dropped_no_observation`, `dropped_no_window`,
+   `retries`, `timeouts`, `filtered`, `dropped_no_observation`, `dropped_no_window`,
    `dropped_batch_error`, `dropped_queue_full`, `pending`, `last_error`.
 
 ## Error handling
@@ -203,6 +208,7 @@ would dominate. They stay in the sensor's database.
 | `ZMS_ANNOTATION_FLUSH_SEC` | `0.5` | ...or this long after the first became sendable |
 | `ZMS_ATTRIBUTION_TIMEOUT_SEC` | `10` | Send a burst as `failed` / `timeout` after this long |
 | `ZMS_ANNOTATION_QUEUE_MAX` | `10000` | Pending-burst cap |
+| `ZMS_ANNOTATION_DECODERS` | `silverspring,rfid` | Send only bursts these decoders recognised (names as in `ATTRIBUTION_DECODERS`); on the Config page |
 
 ## Testing
 

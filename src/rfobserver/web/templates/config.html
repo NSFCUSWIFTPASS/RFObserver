@@ -537,7 +537,7 @@
                         <input type="checkbox" id="zms-annotations-enabled" name="zms_annotations_enabled" {% if settings.ZMS_ANNOTATIONS_ENABLED %}checked{% endif %}>
                         <span class="toggle-text">Burst Annotations</span>
                     </label>
-                    <span style="font-size: 10px; opacity: 0.6; margin-top: 2px; display: block;">Send each detected burst, with its attribution result, as an annotation on its window's observation.</span>
+                    <span style="font-size: 10px; opacity: 0.6; margin-top: 2px; display: block;">Send each burst a checked decoder recognised as an annotation on its window's observation. Needs Attribution on.</span>
                 </div>
                 <div class="form-group">
                     <label for="zms-annotation-batch" title="An observation's bursts go in one request at this many">Batch Size</label>
@@ -548,8 +548,36 @@
                     <input type="number" id="zms-annotation-flush" name="zms_annotation_flush_sec" value="{{ settings.ZMS_ANNOTATION_FLUSH_SEC }}" min="0.1" max="60" step="0.1">
                 </div>
                 <div class="form-group">
-                    <label for="zms-attribution-timeout" title="A burst still waiting for its attribution result after this long is sent as failed (timeout)">Attribution Timeout (s)</label>
+                    <label for="zms-attribution-timeout" title="A burst still waiting for its attribution result after this long is not sent">Attribution Timeout (s)</label>
                     <input type="number" id="zms-attribution-timeout" name="zms_attribution_timeout_sec" value="{{ settings.ZMS_ATTRIBUTION_TIMEOUT_SEC }}" min="1" max="300" step="1">
+                </div>
+            </div>
+            {% set annotation_decoders = settings.ZMS_ANNOTATION_DECODERS.replace(' ', '').lower().split(',') %}
+            <div class="form-row">
+                <div class="form-group">
+                    <label>Annotate Bursts Decoded As</label>
+                    <input type="hidden" id="zms-annotation-decoders" name="zms_annotation_decoders" value="{{ settings.ZMS_ANNOTATION_DECODERS }}">
+                    <ul class="check-list" id="annotation-decoder-list">
+                        {% for key, title in [
+                            ('silverspring', 'SilverSpring-Mesh'),
+                            ('rfid', 'RFID reader'),
+                            ('ssm', 'SSM'),
+                            ('tone', 'Tone'),
+                            ('ssnmesh', 'ssnmesh-like'),
+                            ('rtl433', 'Other rtl_433 devices'),
+                        ] %}
+                        <li>
+                            <label class="check-row">
+                                <input type="checkbox" data-decoder="{{ key }}"{% if key in annotation_decoders %} checked{% endif %}>
+                                <span class="check-row-text">
+                                    <span class="check-row-title">{{ title }}</span>
+                                </span>
+                                <svg class="check-row-mark" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                            </label>
+                        </li>
+                        {% endfor %}
+                    </ul>
+                    <span style="font-size: 10px; opacity: 0.6; margin-top: 4px; display: block;">Other bursts are not sent. Applies to the next burst.</span>
                 </div>
             </div>
         </div>
@@ -614,14 +642,18 @@
     }
     snapshotChecks();
 
-    // The decoder checklist is sent as one comma-separated value through its
+    // Each decoder checklist is sent as one comma-separated value through its
     // hidden input, so the FormData comparison below sees every change.
-    const decoderInput = document.getElementById('attribution-decoders');
-    document.querySelectorAll('#decoder-list input[data-decoder]').forEach(el => {
-        el.addEventListener('change', () => {
-            decoderInput.value = Array.from(document.querySelectorAll('#decoder-list input[data-decoder]'))
-                .filter(c => c.checked).map(c => c.dataset.decoder).join(',');
-            refreshDirty();
+    [['decoder-list', 'attribution-decoders'],
+     ['annotation-decoder-list', 'zms-annotation-decoders']].forEach(([listId, inputId]) => {
+        const input = document.getElementById(inputId);
+        const boxes = document.querySelectorAll('#' + listId + ' input[data-decoder]');
+        boxes.forEach(el => {
+            el.addEventListener('change', () => {
+                input.value = Array.from(boxes)
+                    .filter(c => c.checked).map(c => c.dataset.decoder).join(',');
+                refreshDirty();
+            });
         });
     });
 

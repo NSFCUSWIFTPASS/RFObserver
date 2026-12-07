@@ -24,7 +24,9 @@ Needs only the Python standard library. ssm-tx runs over ssh on --tx-host
 ssm-tx runs standalone (--no-zms), unless --grant-id names an OpenZMS grant the
 caller holds: then it stays under the grant's power limit and stops if the grant
 is revoked. --sim runs ssm-tx without the radio and schedules and checks no
-sensors. The last line printed is DAILY_CHECK_RESULT and a JSON summary.
+sensors. The last line printed is DAILY_CHECK_RESULT and a JSON summary: each
+sensor's score (with its tone and SSM levels) and the preflight (each sensor's
+version, tuning, clock offset and problems; in sim too).
 
 usage (the lab: fleet and sensor on .177, ssm-tx on nano-super):
   python3 tools/daily_check.py --fleet http://192.168.97.177:8888 \\
@@ -626,11 +628,28 @@ def print_summary(ok: bool, args: argparse.Namespace, **fields: Any) -> None:
 
 
 def sensor_summary(r: dict[str, Any]) -> dict[str, Any]:
+    """One sensor in the result line. After its score, what a caller needs to
+    show it and follow it day to day: the tone steps sent, each step's level
+    (None if not heard) and the steps whose size was off, each epoch's median
+    SSM level, the high-sensitivity run's status and its overflow events."""
+    tones = r["tones"]["freqs"]
+    epochs = r["ssm"]["epochs"]
     return {
         "sensor": r["sensor"],
         "ok": r["ok"],
-        "tone_steps": {f: t["steps_found"] for f, t in r["tones"]["freqs"].items()},
-        "ssm_hops": [[e["hops_decoded"], e["hops_sent"]] for e in r["ssm"]["epochs"]],
+        "tone_steps": {f: t["steps_found"] for f, t in tones.items()},
+        "ssm_hops": [[e["hops_decoded"], e["hops_sent"]] for e in epochs],
+        "tone_steps_sent": max((t["steps"] for t in tones.values()), default=0),
+        "tone_levels_db": {
+            f: [None if p is None else p["level_db"] for p in t["per_step"]]
+            for f, t in tones.items()
+        },
+        "tone_steps_off": {
+            f: sum(1 for li in t["linearity"] if not li["ok"]) for f, t in tones.items()
+        },
+        "ssm_levels_db": [e["median_peak_db"] for e in epochs],
+        "hs_status": r["schedule_run"].get("status"),
+        "overflow_events": r["overflow_events"],
     }
 
 
@@ -785,7 +804,10 @@ def main() -> int:
     if any(s["problems"] for s in sensors):
         log("refusing to run: fix the sensor problems above")
         print_summary(
-            False, args, refused=[f"{s['id']}: {pr}" for s in sensors for pr in s["problems"]]
+            False,
+            args,
+            refused=[f"{s['id']}: {pr}" for s in sensors for pr in s["problems"]],
+            preflight=sensors,
         )
         return 2
     ids = [s["id"] for s in sensors]
@@ -895,6 +917,7 @@ def main() -> int:
         tones_rc=tones["rc"],
         epochs_rc=[ep["rc"] for ep in epochs],
         sensors=[sensor_summary(r) for r in results],
+        preflight=sensors,
         report=args.report,
     )
     return 0 if ok else 1

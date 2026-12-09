@@ -875,6 +875,12 @@ def main() -> int:
         f"  tones done (rc {tones['rc']}): "
         f"{tones['complete'][0] if tones['complete'] else tones['tail']}"
     )
+    if tones["first_segment_log"]:
+        # The radio starts after --utc-start (about 0.5 s at HCRO), longer
+        # than a 100 ms step: match the steps from when the first one began.
+        began = tones["first_segment_log"] - tx_skew
+        log(f"  first tone step began {(began - t0) * 1000:+.0f} ms from the planned start")
+        steps = tone_steps(seq, began)
     epochs = []
     for g in args.ssm_gains:
         log(f"SSM epoch at {g:g} dB gain ({g + EIRP_AT_ZERO_GAIN:g} dBm)")

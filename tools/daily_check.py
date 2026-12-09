@@ -62,10 +62,18 @@ from typing import Any
 # ssm-tx: EIRP (dBm) = TX gain (dB) - 81.8 (8 dBm at the 89.8 dB maximum).
 EIRP_AT_ZERO_GAIN = -81.8
 MAX_GAIN_DB = 89.8
-# The SSM band (ssm_config.yaml: 83 channels, 902.6 to 927.2 MHz).
+# The SSM hop plan (ssm_config.yaml: 83 channels 300 kHz apart, 902.6 to
+# 927.2 MHz at 915 MHz). Set for --center-freq in main.
+SSM_CHANNELS = 83
+SSM_SPACING_HZ = 300e3
 SSM_BAND = (902.6e6, 927.2e6)
+# The 900 MHz ISM band, where ssm-tx's own hop plan and auto-grants apply.
+ISM_900 = (902e6, 928e6)
 HOP_FREQ_TOL_HZ = 150e3
 HOP_TIME_TOL_S = 1.5
+# The tone waveform (tone_100kHz_-150kHz) is two tones, 150 kHz below and
+# 100 kHz above the centre; set for --center-freq in main.
+TONE_OFFSETS_HZ = (-150e3, 100e3)
 TONE_FREQS = (914.85e6, 915.10e6)
 # Starts the last line printed, the JSON summary a caller reads.
 RESULT_PREFIX = "DAILY_CHECK_RESULT "
@@ -121,7 +129,8 @@ def tuning_problems(ident: dict[str, Any]) -> list[str]:
         problems.append(f"tones {missing} MHz outside {lo / 1e6:.2f}-{hi / 1e6:.2f}")
     if not (lo < SSM_BAND[0] and SSM_BAND[1] < hi):
         problems.append(
-            f"SSM band 902.6-927.2 MHz not inside {lo / 1e6:.2f}-{hi / 1e6:.2f} (hops unseen)"
+            f"SSM band {SSM_BAND[0] / 1e6:.2f}-{SSM_BAND[1] / 1e6:.2f} MHz not inside "
+            f"{lo / 1e6:.2f}-{hi / 1e6:.2f} (hops unseen)"
         )
     return problems
 
@@ -341,7 +350,10 @@ def expand(path: str) -> str:
     return shlex.quote(path)
 
 
-def stage(tx: Tx, seq: dict[str, Any], waveforms: Path, gains: list[float]) -> None:
+def stage(
+    tx: Tx, seq: dict[str, Any], waveforms: Path, gains: list[float], replan: bool = False
+) -> None:
+    """replan: hop over SSM_BAND rather than ssm-tx's own 900 MHz plan."""
     tx.check(f"mkdir -p {shlex.quote(tx.dir)}")
     files = sorted({s["file"] for s in seq["segments"] if "file" in s})
     for f in files:
@@ -358,7 +370,12 @@ def stage(tx: Tx, seq: dict[str, Any], waveforms: Path, gains: list[float]) -> N
             f"c['rf']['tx_gain'] = {g!r}\n"
             "c['hopping']['epoch_limit'] = 1\n"
             "c['hopping']['continuous'] = True\n"
-            "c['logging']['level'] = 'DEBUG'\n"
+            + (
+                f"c['rf']['freq_start'] = {SSM_BAND[0]!r}\nc['rf']['freq_stop'] = {SSM_BAND[1]!r}\n"
+                if replan
+                else ""
+            )
+            + "c['logging']['level'] = 'DEBUG'\n"
             "c['logging']['log_transmissions'] = True\n"
             f"c['logging']['log_file'] = 'epoch_g{g:g}.log'\n"
             f"yaml.safe_dump(c, open('epoch_g{g:g}.yaml', 'w'))\n"
@@ -407,10 +424,13 @@ def run_tones(
     }
 
 
-def run_epoch(tx: Tx, gain: float, timeout: float) -> dict[str, Any]:
+def run_epoch(tx: Tx, gain: float, timeout: float, band: str | None = None) -> dict[str, Any]:
+    """band: "min,max" for the grant ssm-tx requests (--zms-auto away from 900 MHz,
+    where its own auto-grants do not apply); asked for at this epoch's EIRP."""
     power = gain + EIRP_AT_ZERO_GAIN
+    grant = f"--band {shlex.quote(f'{band},{power:g}')} " if band else ""
     cmd = (
-        f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {expand(tx.ssm_tx)} {tx.flags} "
+        f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {expand(tx.ssm_tx)} {tx.flags} {grant}"
         f"--config epoch_g{gain:g}.yaml --power {power:g} > epoch_g{gain:g}.out 2>&1; "
         f"echo rc=$?; cat epoch_g{gain:g}.log"
     )
@@ -727,9 +747,10 @@ def main() -> int:
     )
     p.add_argument(
         "--grant-band",
-        default="902.4e6,927.4e6",
         metavar="MIN,MAX",
-        help="with --zms-auto: the band (Hz) the tone run's grant asks for",
+        help="with --zms-auto: the band (Hz) the grants ask for (default at 900 MHz: "
+        "902.4e6,927.4e6 for the tones, ssm-tx's own auto-grants for the SSM epochs; "
+        "required elsewhere)",
     )
     p.add_argument(
         "--sim",
@@ -742,7 +763,18 @@ def main() -> int:
         type=Path,
         help="folder with the sequence's waveform files (default: beside it)",
     )
-    p.add_argument("--center-freq", type=float, default=915e6, help="tone sequence centre (Hz)")
+    p.add_argument(
+        "--center-freq",
+        type=float,
+        default=915e6,
+        help="centre (Hz) of the tones and the SSM hops; the sensors must be tuned to it",
+    )
+    p.add_argument(
+        "--ssm-start",
+        type=float,
+        help="first SSM channel (Hz; default 902.6e6 at 915 MHz, else centred on "
+        "--center-freq); ssm-tx's hop plan is rewritten when it is not 902.6e6",
+    )
     p.add_argument(
         "--tone-offset-db", type=float, default=0.0, help="shift every tone step by this (dB)"
     )
@@ -792,6 +824,22 @@ def main() -> int:
         "--dry-run", action="store_true", help="check and plan only; transmit and schedule nothing"
     )
     args = p.parse_args()
+
+    global SSM_BAND, TONE_FREQS
+    TONE_FREQS = tuple(args.center_freq + o for o in TONE_OFFSETS_HZ)
+    span = (SSM_CHANNELS - 1) * SSM_SPACING_HZ
+    if args.ssm_start is None:
+        at_915 = abs(args.center_freq - 915e6) < 1e3
+        args.ssm_start = 902.6e6 if at_915 else round(args.center_freq - span / 2, -5)
+    SSM_BAND = (args.ssm_start, args.ssm_start + span)
+    replan = abs(args.ssm_start - 902.6e6) > 1.0
+    in_900 = ISM_900[0] <= args.center_freq <= ISM_900[1]
+    if args.zms_auto and not args.grant_id and not args.grant_band and not in_900:
+        p.error("--zms-auto away from 900 MHz needs --grant-band MIN,MAX")
+    tone_band = args.grant_band or "902.4e6,927.4e6"
+    # ssm-tx's auto-grants cover only 900 MHz: with --grant-band (required
+    # elsewhere) the epochs ask for that band too.
+    epoch_band = args.grant_band if (args.zms_auto and not args.grant_id) else None
 
     seq = json.loads(args.sequence.read_text())
     waveforms = args.waveforms or args.sequence.parent
@@ -874,7 +922,7 @@ def main() -> int:
         return 0
 
     log("staging the TX host")
-    stage(tx, seq, waveforms, args.ssm_gains)
+    stage(tx, seq, waveforms, args.ssm_gains, replan=replan)
     hs_start_ms = int(hs_start * 1000)
     if args.sim:
         log("sim: scheduling nothing on the sensors")
@@ -906,7 +954,7 @@ def main() -> int:
     band = None
     if args.zms_auto and not args.grant_id:
         top = max(s["power_dbm"] for s in steps if s["power_dbm"] is not None)
-        band = f"{args.grant_band},{top:g}"
+        band = f"{tone_band},{top:g}"
     tones = run_tones(tx, args.center_freq, rate, t0, timeout=args.lead + 60, band=band)
     log(
         f"  tones done (rc {tones['rc']}): "
@@ -921,7 +969,7 @@ def main() -> int:
     epochs = []
     for g in args.ssm_gains:
         log(f"SSM epoch at {g:g} dB gain ({g + EIRP_AT_ZERO_GAIN:g} dBm)")
-        ep = run_epoch(tx, g, timeout=90)
+        ep = run_epoch(tx, g, timeout=90, band=epoch_band)
         log(f"  rc {ep['rc']}, {len(ep['hops'])} hops logged")
         epochs.append(ep)
     tx_ok = tones["rc"] == "0" and all(ep["rc"] == "0" for ep in epochs)

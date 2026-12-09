@@ -21,11 +21,17 @@ back what each sensor detected and score it.
 Needs only the Python standard library. ssm-tx runs over ssh on --tx-host
 (key login), or locally without it.
 
+A sensor the preflight finds a problem with (offline, an older RFObserver, a
+high-sensitivity run already on, tuned away from the tones) is skipped: it is
+not scheduled or scored, and the check fails, but the others are still scored.
+It refuses to run only if no sensor can run it, or with --strict.
+
 ssm-tx runs standalone (--no-zms), unless --grant-id names an OpenZMS grant the
 caller holds: then it stays under the grant's power limit and stops if the grant
 is revoked. --sim runs ssm-tx without the radio and schedules and checks no
 sensors. The last line printed is DAILY_CHECK_RESULT and a JSON summary: each
-sensor's score (with its tone and SSM levels), the preflight (each sensor's
+sensor's score (with its tone and SSM levels), the sensors skipped and why, the
+preflight (each sensor's
 version, tuning, clock offset and problems; in sim too), and what was sent: each
 tone step's and SSM epoch's TX gain and the EIRP ssm-tx takes it for.
 
@@ -754,6 +760,11 @@ def main() -> int:
     p.add_argument(
         "--linearity-tol-db", type=float, default=2.0, help="step size error to flag (dB)"
     )
+    p.add_argument(
+        "--strict",
+        action="store_true",
+        help="refuse to run if any sensor has a problem (default: skip those sensors)",
+    )
     p.add_argument("--report", type=Path, help="write the full result as JSON here")
     p.add_argument(
         "--dry-run", action="store_true", help="check and plan only; transmit and schedule nothing"
@@ -815,8 +826,12 @@ def main() -> int:
         log(f"  fleet {args.fleet}: clock {api.clock_offset() * 1000:+.0f} ms")
     tx_skew = tx.clock_offset()
     log(f"  TX host {args.tx_host or 'local'}: clock {tx_skew * 1000:+.0f} ms")
-    if any(s["problems"] for s in sensors):
-        log("refusing to run: fix the sensor problems above")
+    # A sensor with a problem is skipped: not scheduled or scored
+    skipped = [{"sensor": s["id"], "problems": s["problems"]} for s in sensors if s["problems"]]
+    ids = [s["id"] for s in sensors if not s["problems"]]
+    if skipped and (args.strict or not ids):
+        why = "--strict" if ids else "no sensor can run it"
+        log(f"refusing to run ({why}): fix the sensor problems above")
         print_summary(
             False,
             args,
@@ -824,7 +839,8 @@ def main() -> int:
             preflight=sensors,
         )
         return 2
-    ids = [s["id"] for s in sensors]
+    for s in skipped:
+        log(f"skipping {s['sensor']}: not scheduled or scored")
 
     t0 = math.ceil(time.time() + args.lead)
     steps = tone_steps(seq, t0)
@@ -837,7 +853,7 @@ def main() -> int:
         f"high sensitivity {iso(hs_start)} for {args.hs_seconds:g} s"
     )
     if args.dry_run:
-        print_summary(True, args, dry_run=True, t0=iso(t0))
+        print_summary(True, args, dry_run=True, t0=iso(t0), skipped=skipped)
         return 0
 
     log("staging the TX host")
@@ -911,6 +927,7 @@ def main() -> int:
         "sim": args.sim,
         "tone_offset_db": args.tone_offset_db,
         "sensors": sensors,
+        "skipped": skipped,
         "tones_tx": tones,
         "epochs_tx": [
             {k: v for k, v in e.items() if k != "hops"} | {"hops": len(e["hops"])} for e in epochs
@@ -920,9 +937,13 @@ def main() -> int:
     if args.report:
         args.report.write_text(json.dumps(report, indent=1, default=str))
         log(f"report: {args.report}")
-    # sim: the sensors heard nothing, so pass on ssm-tx alone
-    ok = tx_ok if args.sim else all(r["ok"] for r in results)
-    print(f"\nDaily check: {'PASS' if ok else 'FAIL'}{' (sim: ssm-tx only)' if args.sim else ''}")
+    # sim: the sensors heard nothing, so pass on ssm-tx alone. Otherwise a
+    # skipped sensor fails the check too.
+    ok = tx_ok if args.sim else (all(r["ok"] for r in results) and not skipped)
+    print(
+        f"\nDaily check: {'PASS' if ok else 'FAIL'}{' (sim: ssm-tx only)' if args.sim else ''}"
+        + (f" (skipped: {', '.join(s['sensor'] for s in skipped)})" if skipped else "")
+    )
     print_summary(
         ok,
         args,
@@ -932,6 +953,7 @@ def main() -> int:
         epochs_rc=[ep["rc"] for ep in epochs],
         **sent_summary(steps, args.ssm_gains),
         sensors=[sensor_summary(r) for r in results],
+        skipped=skipped,
         preflight=sensors,
         report=args.report,
     )

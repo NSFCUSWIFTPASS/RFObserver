@@ -46,6 +46,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import shlex
 import statistics
 import subprocess
@@ -319,10 +320,17 @@ class Tx:
         return best[1]
 
 
-def ssm_tx_flags(grant_id: str | None, sim: bool) -> str:
-    """Standalone (--no-zms), or under a grant the caller holds and releases.
-    --stop-on-revoke: exit if the grant is revoked, rather than request one."""
-    flags = f"--grant-id {shlex.quote(grant_id)} --stop-on-revoke" if grant_id else "--no-zms"
+def ssm_tx_flags(grant_id: str | None, sim: bool, zms_auto: bool = False) -> str:
+    """Standalone (--no-zms), under a grant the caller holds and releases, or
+    (zms_auto) ssm-tx's normal mode: each run requests its own grant and
+    releases it at exit. --stop-on-revoke: exit if the grant is revoked,
+    rather than request one."""
+    if grant_id:
+        flags = f"--grant-id {shlex.quote(grant_id)} --stop-on-revoke"
+    elif zms_auto:
+        flags = "--stop-on-revoke"
+    else:
+        flags = "--no-zms"
     return f"{flags} --sim" if sim else flags
 
 
@@ -371,16 +379,24 @@ def ssm_log_times(text: str) -> list[tuple[float, str]]:
     return out
 
 
-def run_tones(tx: Tx, center: float, rate: float, t0: float, timeout: float) -> dict[str, Any]:
+def run_tones(
+    tx: Tx, center: float, rate: float, t0: float, timeout: float, band: str | None = None
+) -> dict[str, Any]:
+    """band: "min,max,eirp" for the grant ssm-tx requests (--zms-auto). The tones
+    have no fixed power, so without it the grant comes at 0 dBm and caps the
+    steps above that."""
     start = datetime.fromtimestamp(t0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    grant = f"--band {shlex.quote(band)} " if band else ""
     cmd = (
-        f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {expand(tx.ssm_tx)} {tx.flags} "
+        f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {expand(tx.ssm_tx)} {tx.flags} {grant}"
         f"--iq-sequence tone_steps.json --center-freq {center:g} --sample-rate {rate:g} "
         f"--utc-start {start} > tones.log 2>&1; echo rc=$?; cat tones.log"
     )
     out = tx.run(cmd, timeout).stdout.decode(errors="replace")
     lines = ssm_log_times(out)
-    segs = [t for t, m in lines if m.startswith("Starting ")]
+    # "Starting <file> (0.1s, 81.8 dB)" or "Starting blank 0.05s", not the
+    # "Starting ZMS subscription..." of a run under a grant.
+    segs = [t for t, m in lines if re.match(r"Starting (blank \d|\S+ \()", m)]
     done = [m for _, m in lines if m.startswith("Sequence complete")]
     rc = out.split("rc=", 1)[1].split()[0] if "rc=" in out else "?"
     return {
@@ -624,7 +640,13 @@ def print_result(r: dict[str, Any]) -> None:
 
 def print_summary(ok: bool, args: argparse.Namespace, **fields: Any) -> None:
     """The last line: RESULT_PREFIX and the JSON a caller reads."""
-    summary = {"ok": ok, "sim": args.sim, "grant_id": args.grant_id, **fields}
+    summary = {
+        "ok": ok,
+        "sim": args.sim,
+        "grant_id": args.grant_id,
+        "zms_auto": args.zms_auto,
+        **fields,
+    }
     print(RESULT_PREFIX + json.dumps(summary, default=str), flush=True)
 
 
@@ -696,7 +718,18 @@ def main() -> int:
     )
     p.add_argument(
         "--grant-id",
-        help="OpenZMS grant the caller holds: ssm-tx runs under it (default: --no-zms)",
+        help="OpenZMS grant the caller holds: ssm-tx runs under it (else see --zms-auto)",
+    )
+    p.add_argument(
+        "--zms-auto",
+        action="store_true",
+        help="ssm-tx requests its own OpenZMS grant for each run (its normal mode)",
+    )
+    p.add_argument(
+        "--grant-band",
+        default="902.4e6,927.4e6",
+        metavar="MIN,MAX",
+        help="with --zms-auto: the band (Hz) the tone run's grant asks for",
     )
     p.add_argument(
         "--sim",
@@ -790,7 +823,7 @@ def main() -> int:
         args.tx_host,
         args.ssm_tx,
         f"{args.workdir.rstrip('/')}/{stamp}",
-        ssm_tx_flags(args.grant_id, args.sim),
+        ssm_tx_flags(args.grant_id, args.sim, args.zms_auto),
     )
     if tx.dir.startswith("~/"):
         tx.dir = tx.check("echo $HOME").strip() + tx.dir[1:]
@@ -870,7 +903,11 @@ def main() -> int:
         log(f"scheduled {hs_id} on {', '.join(ids)} ({api.kind})")
 
     log("tones: ssm-tx waits for its --utc-start")
-    tones = run_tones(tx, args.center_freq, rate, t0, timeout=args.lead + 60)
+    band = None
+    if args.zms_auto and not args.grant_id:
+        top = max(s["power_dbm"] for s in steps if s["power_dbm"] is not None)
+        band = f"{args.grant_band},{top:g}"
+    tones = run_tones(tx, args.center_freq, rate, t0, timeout=args.lead + 60, band=band)
     log(
         f"  tones done (rc {tones['rc']}): "
         f"{tones['complete'][0] if tones['complete'] else tones['tail']}"
@@ -914,6 +951,7 @@ def main() -> int:
         "tx_host": args.tx_host,
         "tx_clock_offset_s": round(tx_skew, 4),
         "grant_id": args.grant_id,
+        "zms_auto": args.zms_auto,
         "sim": args.sim,
         "tone_offset_db": args.tone_offset_db,
         "sensors": sensors,

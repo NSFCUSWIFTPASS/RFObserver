@@ -332,6 +332,7 @@ async def run(settings: AppSettings) -> None:
         build_receiver=build_receiver,
         build_processor=build_processor,
         on_give_up=make_give_up_handler(settings.EXIT_ON_CRASH_GIVE_UP),
+        sdr_temperature_interval_sec=settings.SDR_TEMPERATURE_INTERVAL_SEC,
     )
     if settings.SENSOR_ACTIVE:
         await supervisor.set_active(True)

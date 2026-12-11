@@ -396,13 +396,18 @@ def ssm_log_times(text: str) -> list[tuple[float, str]]:
     return out
 
 
+def iso_s(t: float) -> str:
+    """Whole-second UTC time as ssm-tx's --utc-start takes it."""
+    return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def run_tones(
     tx: Tx, center: float, rate: float, t0: float, timeout: float, band: str | None = None
 ) -> dict[str, Any]:
     """band: "min,max,eirp" for the grant ssm-tx requests (--zms-auto). The tones
     have no fixed power, so without it the grant comes at 0 dBm and caps the
     steps above that."""
-    start = datetime.fromtimestamp(t0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    start = iso_s(t0)
     grant = f"--band {shlex.quote(band)} " if band else ""
     cmd = (
         f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {expand(tx.ssm_tx)} {tx.flags} {grant}"
@@ -424,23 +429,34 @@ def run_tones(
     }
 
 
-def run_epoch(tx: Tx, gain: float, timeout: float, band: str | None = None) -> dict[str, Any]:
+def run_epoch(
+    tx: Tx, gain: float, timeout: float, band: str | None = None, start: float | None = None
+) -> dict[str, Any]:
     """band: "min,max" for the grant ssm-tx requests (--zms-auto away from 900 MHz,
-    where its own auto-grants do not apply); asked for at this epoch's EIRP."""
+    where its own auto-grants do not apply); asked for at this epoch's EIRP.
+    start: the first hop's UTC time (--utc-start; ssm-tx with timed hopping,
+    PR #32). ssm-tx inits and gets its grant, then holds until then; if it is
+    ready only after that, it sends nothing and exits 1."""
     power = gain + EIRP_AT_ZERO_GAIN
     grant = f"--band {shlex.quote(f'{band},{power:g}')} " if band else ""
+    timed = f"--utc-start {iso_s(start)} " if start else ""
     cmd = (
         f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {expand(tx.ssm_tx)} {tx.flags} {grant}"
-        f"--config epoch_g{gain:g}.yaml --power {power:g} > epoch_g{gain:g}.out 2>&1; "
+        f"{timed}--config epoch_g{gain:g}.yaml --power {power:g} > epoch_g{gain:g}.out 2>&1; "
         f"echo rc=$?; cat epoch_g{gain:g}.log"
     )
     out = tx.run(cmd, timeout).stdout.decode(errors="replace")
     rc = out.split("rc=", 1)[1].split()[0] if "rc=" in out else "?"
     hops = []
-    start = end = None
+    began = end = ready = None
+    late = None
     for t, m in ssm_log_times(out):
-        if m.startswith("Starting transmission"):
-            start = t
+        if m.startswith("Ready; waiting"):
+            ready = t
+        elif "already passed" in m:
+            late = m
+        elif m.startswith("Starting transmission"):
+            began = t
         elif m.startswith("Epoch 1 completed"):
             end = t
         elif m.startswith("CH ") and "MHz" in m:
@@ -450,7 +466,19 @@ def run_epoch(tx: Tx, gain: float, timeout: float, band: str | None = None) -> d
             mhz = float(parts[1].split()[0])
             sent = float(parts[2].split()[1].rstrip("ms")) / 1000
             hops.append({"t_log": t, "t_air": t - sent, "freq_hz": mhz * 1e6})
-    return {"gain_db": gain, "power_dbm": power, "rc": rc, "start": start, "end": end, "hops": hops}
+    return {
+        "gain_db": gain,
+        "power_dbm": power,
+        "rc": rc,
+        "start": began,
+        "end": end,
+        "hops": hops,
+        "planned_start": start,
+        # ssm-tx logs "Ready; waiting" only when it honours --utc-start in
+        # hopping mode (0.4.7 ignores the flag there and starts at once).
+        "held": ready is not None,
+        "late": late,
+    }
 
 
 # ---------------------------------------------------------------- checks
@@ -808,6 +836,21 @@ def main() -> int:
         "--capture-ms", type=int, default=2000, help="IQ capture of the tones (ms; 0: none)"
     )
     p.add_argument(
+        "--epoch-capture-ms",
+        type=int,
+        default=0,
+        help="IQ capture of the start of each SSM epoch (ms; 0: none). Starts each "
+        "epoch at a set time with --utc-start, which needs ssm-tx with timed "
+        "hopping (PR #32; 0.4.7 ignores it)",
+    )
+    p.add_argument(
+        "--epoch-lead",
+        type=float,
+        default=40.0,
+        help="with --epoch-capture-ms: seconds from launching ssm-tx to the "
+        "epoch's first hop (scheduling, radio init and the grant)",
+    )
+    p.add_argument(
         "--min-tone-steps", type=int, default=5, help="steps each tone must show to pass"
     )
     p.add_argument(
@@ -859,6 +902,13 @@ def main() -> int:
     for g in args.ssm_gains:
         if not 0 <= g <= MAX_GAIN_DB:
             sys.exit(f"--ssm-gains {g} is outside 0-{MAX_GAIN_DB} dB")
+    if args.epoch_capture_ms:
+        # Each timed epoch waits --epoch-lead, then hops for about 20 s.
+        seq_s = sum(float(s.get("dur", s.get("blank", 0.0))) for s in seq["segments"])
+        need = math.ceil(args.hs_pre + seq_s + 2 * (args.epoch_lead + 22) + 5)
+        if args.hs_seconds < need:
+            print(f"--epoch-capture-ms: high sensitivity raised to {need} s to cover both epochs")
+            args.hs_seconds = float(need)
     if not 0 < args.hs_seconds <= 300:
         sys.exit("--hs-seconds must be 1 to 300")
     seq["waveform_dir"] = "."
@@ -916,6 +966,12 @@ def main() -> int:
         f"{steps[0]['power_dbm']} to {steps[-1]['power_dbm']} dBm), "
         f"then SSM epochs at {args.ssm_gains[0]:g} and {args.ssm_gains[1]:g} dB gain; "
         f"high sensitivity {iso(hs_start)} for {args.hs_seconds:g} s"
+        + (
+            f"; each epoch timed {args.epoch_lead:g} s after its launch, "
+            f"{args.epoch_capture_ms} ms IQ capture of its start"
+            if args.epoch_capture_ms
+            else ""
+        )
     )
     if args.dry_run:
         print_summary(True, args, dry_run=True, t0=iso(t0))
@@ -967,10 +1023,34 @@ def main() -> int:
         log(f"  first tone step began {(began - t0) * 1000:+.0f} ms from the planned start")
         steps = tone_steps(seq, began)
     epochs = []
-    for g in args.ssm_gains:
+    for k, g in enumerate(args.ssm_gains, 1):
         log(f"SSM epoch at {g:g} dB gain ({g + EIRP_AT_ZERO_GAIN:g} dBm)")
-        ep = run_epoch(tx, g, timeout=90, band=epoch_band)
+        start = None
+        if args.epoch_capture_ms:
+            start = math.ceil(time.time() + args.epoch_lead)
+            if not args.sim:
+                api.schedule(
+                    ids,
+                    {
+                        "id": f"daily-{stamp}-iq-epoch{k}",
+                        "start_ms": int(start * 1000) - 250,
+                        "duration_ms": args.epoch_capture_ms,
+                        "label": f"Daily check SSM epoch {k} ({g:g} dB) {stamp}",
+                    },
+                )
+            log(
+                f"  first hop at {iso(start)}"
+                + ("" if args.sim else f"; capture scheduled ({args.epoch_capture_ms} ms)")
+            )
+        ep = run_epoch(tx, g, timeout=args.epoch_lead + 90, band=epoch_band, start=start)
         log(f"  rc {ep['rc']}, {len(ep['hops'])} hops logged")
+        if start:
+            if ep["late"]:
+                log(f"  WARNING: ssm-tx was ready too late: {ep['late']} (raise --epoch-lead)")
+            elif not ep["held"]:
+                log("  WARNING: ssm-tx did not hold for --utc-start (no timed hopping)")
+            elif ep["start"]:
+                log(f"  transmission started {(ep['start'] - start) * 1000:+.0f} ms from the plan")
         epochs.append(ep)
     tx_ok = tones["rc"] == "0" and all(ep["rc"] == "0" for ep in epochs)
 

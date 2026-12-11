@@ -84,7 +84,7 @@ def parse_instant(value: Any, name: str) -> int:
 
 
 def _int(body: dict[str, Any], name: str, *, minimum: int) -> int | None:
-    value = body.get(name)
+    value: object = body.get(name)
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, int):

@@ -154,6 +154,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             }
             if sup.gave_up:
                 body["status"] = "degraded"
+            reading = getattr(sup, "sdr_temperature", None)
+            body["sdr_temperature"] = reading.to_health() if reading is not None else None
             if proc is not None and hasattr(proc, "isolation_status"):
                 body["isolation"] = proc.isolation_status()
             if proc is not None and hasattr(proc, "tone_detector_status"):

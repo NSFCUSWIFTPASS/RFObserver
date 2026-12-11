@@ -19,8 +19,10 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from prometheus_client import CONTENT_TYPE_LATEST
 
 from rfobserver.__about__ import __version__
+from rfobserver.metrics.prometheus import render_sdr_temperature
 from rfobserver.storage.rollup import METRICS, ROLLUP_OLDEST_KEY, Candidate, select_peaks
 from rfobserver.web.routes.config import _persist_settings
 from rfobserver.web.uiprefs import THEME_VALUES, UI_PREFS_KEY
@@ -208,6 +210,18 @@ async def status_bar(request: Request) -> str:
     supervisor = getattr(request.app.state, "supervisor", None)
     active = bool(getattr(supervisor, "active", True))
     return build_status_bar_html(request.app.state.settings, active=active)
+
+
+@router.get("/metrics/sdr", response_class=Response)
+async def sdr_metrics(request: Request) -> Response:
+    """The SDR temperature in Prometheus text format, for a scrape.
+
+    In web-only mode (no pipeline) and while the sensor is in Standby there is
+    no reading, so only rfobs_sdr_temperature_available (0) is served.
+    """
+    supervisor = getattr(request.app.state, "supervisor", None)
+    reading = supervisor.sdr_temperature if supervisor is not None else None
+    return Response(render_sdr_temperature(reading), media_type=CONTENT_TYPE_LATEST)
 
 
 @router.get("/sensor")

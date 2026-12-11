@@ -329,6 +329,11 @@ class AppSettings(BaseSettings):
     # instead of leaving a live process with the sensor silently inactive.
     EXIT_ON_CRASH_GIVE_UP: bool = True
 
+    # How often to read the SDR's temperature while the sensor is active (s;
+    # 0: never). Shown in /api/health and served for Prometheus at
+    # /api/metrics/sdr. A B200 read takes a few ms. RTL-SDRs report none.
+    SDR_TEMPERATURE_INTERVAL_SEC: float = 15.0
+
     # Receiver hardware: "uhd" (USRP B2xx) or "rtlsdr" (RTL2832U dongle,
     # capture/rtlsdr_receiver.py; BANDWIDTH 0.9-3.2 MS/s, 2.4 is reliable).
     # MOCK_RECEIVER overrides both.

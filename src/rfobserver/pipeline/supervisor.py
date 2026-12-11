@@ -12,10 +12,13 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
+from rfobserver.capture.temperature import SdrTemperatureSampler
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from rfobserver.capture.receiver import IReceiver
+    from rfobserver.capture.temperature import SdrTemperature
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +45,10 @@ class PipelineSupervisor:
         build_processor: Callable[..., Any],
         on_processor_change: Callable[[Any | None], None] | None = None,
         on_give_up: Callable[[], None] | None = None,
+        sdr_temperature_interval_sec: float = 0.0,
     ) -> None:
+        """sdr_temperature_interval_sec: how often to read the live receiver's
+        temperature (0: never). Not read in replay."""
         self._build_receiver = build_receiver
         self._build_processor = build_processor
         self._on_processor_change = on_processor_change
@@ -58,6 +64,9 @@ class PipelineSupervisor:
         self._consecutive_crashes = 0
         self._last_crash_ts = 0.0
         self._gave_up = False
+        self._sdr_temperature_interval_sec = sdr_temperature_interval_sec
+        self._temperature_sampler: SdrTemperatureSampler | None = None
+        self._temperature_task: asyncio.Task[None] | None = None
 
     @property
     def active(self) -> bool:
@@ -70,6 +79,12 @@ class PipelineSupervisor:
     @property
     def receiver(self) -> IReceiver | None:
         return self._receiver
+
+    @property
+    def sdr_temperature(self) -> SdrTemperature | None:
+        """The live receiver's latest temperature reading, if a recent one exists."""
+        sampler = self._temperature_sampler
+        return sampler.latest() if sampler is not None else None
 
     @property
     def gave_up(self) -> bool:
@@ -141,6 +156,10 @@ class PipelineSupervisor:
         self._processor = processor
         self._task = asyncio.create_task(processor.run())
         self._task.add_done_callback(self._on_task_done)
+        if self._sdr_temperature_interval_sec > 0 and not self._replay:
+            sampler = SdrTemperatureSampler(receiver, self._sdr_temperature_interval_sec)
+            self._temperature_sampler = sampler
+            self._temperature_task = asyncio.create_task(sampler.run())
         self._active = True
         logger.info("Sensor activated")
         self._notify(processor)
@@ -151,6 +170,7 @@ class PipelineSupervisor:
             stop_timeout = _STOP_TIMEOUT_SEC if timeout is None else timeout
             loop = asyncio.get_running_loop()
             processor, task, receiver = self._processor, self._task, self._receiver
+            await self._stop_temperature_sampler()
             if processor is not None:
                 processor.stop()
             if task is not None:
@@ -185,6 +205,20 @@ class PipelineSupervisor:
             self._notify(None)
         finally:
             self._stopping = False
+
+    async def _stop_temperature_sampler(self) -> None:
+        """Stop reading the temperature before the receiver it reads is closed."""
+        task, self._temperature_task = self._temperature_task, None
+        self._temperature_sampler = None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("SDR temperature sampler raised")
 
     def _notify(self, processor: Any | None) -> None:
         if self._on_processor_change is not None:

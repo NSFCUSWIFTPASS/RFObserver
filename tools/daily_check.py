@@ -396,6 +396,13 @@ def ssm_log_times(text: str) -> list[tuple[float, str]]:
     return out
 
 
+def remote_limit(timeout: float) -> str:
+    """Stop ssm-tx on the TX host (SIGTERM, exit 124) before the local ssh
+    times out, so a run that stalls (an OpenZMS grant that keeps being denied
+    and retried) does not outlive the check."""
+    return f"timeout -s TERM {max(5, int(timeout) - 10)} "
+
+
 def iso_s(t: float) -> str:
     """Whole-second UTC time as ssm-tx's --utc-start takes it."""
     return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -410,7 +417,8 @@ def run_tones(
     start = iso_s(t0)
     grant = f"--band {shlex.quote(band)} " if band else ""
     cmd = (
-        f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {expand(tx.ssm_tx)} {tx.flags} {grant}"
+        f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {remote_limit(timeout)}"
+        f"{expand(tx.ssm_tx)} {tx.flags} {grant}"
         f"--iq-sequence tone_steps.json --center-freq {center:g} --sample-rate {rate:g} "
         f"--utc-start {start} > tones.log 2>&1; echo rc=$?; cat tones.log"
     )
@@ -441,7 +449,8 @@ def run_epoch(
     grant = f"--band {shlex.quote(f'{band},{power:g}')} " if band else ""
     timed = f"--utc-start {iso_s(start)} " if start else ""
     cmd = (
-        f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {expand(tx.ssm_tx)} {tx.flags} {grant}"
+        f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {remote_limit(timeout)}"
+        f"{expand(tx.ssm_tx)} {tx.flags} {grant}"
         f"{timed}--config epoch_g{gain:g}.yaml --power {power:g} > epoch_g{gain:g}.out 2>&1; "
         f"echo rc=$?; cat epoch_g{gain:g}.log"
     )
@@ -1022,6 +1031,12 @@ def main() -> int:
         began = tones["first_segment_log"] - tx_skew
         log(f"  first tone step began {(began - t0) * 1000:+.0f} ms from the planned start")
         steps = tone_steps(seq, began)
+    if tones["rc"] != "0" and not args.sim:
+        # Usually an OpenZMS grant that was denied: the epochs would ask for
+        # the same band and be denied too.
+        log("ssm-tx did not send the tones: not starting the SSM epochs")
+        print_summary(False, args, t0=iso(t0), tx_ok=False, tones_rc=tones["rc"], preflight=sensors)
+        return 1
     epochs = []
     for k, g in enumerate(args.ssm_gains, 1):
         log(f"SSM epoch at {g:g} dB gain ({g + EIRP_AT_ZERO_GAIN:g} dBm)")

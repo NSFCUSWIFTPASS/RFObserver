@@ -7,7 +7,8 @@ the hardware actually tuned to and when (see docs/superpowers/specs/
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -18,3 +19,21 @@ class TuneInfo:
     lo_lock_ms: float | None
     locked_device_time: float | None  # device seconds at lock; None without a device clock
     locked_host_time: float  # time.time() at lock
+
+
+@dataclass(frozen=True)
+class RetuneResult:
+    """Outcome of ``StreamingProcessor.retune()``, reported at LO lock."""
+
+    applied: str  # "radio" | "reconfigure" | "settings"
+    requested_hz: int
+    center_freq_hz: float | None
+    lo_locked: bool | None
+    lo_lock_ms: float | None
+    stall_ms: float | None  # receiver thread took the retune -> start_cont
+    valid_from_utc: str | None  # ISO-8601 UTC of the device time at lock
+    stream_position: int | None  # ring total_written at the restart (= boundary)
+    error: str | None = None  # set when the tune failed and the old frequency was restored
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)

@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 
 from rfobserver.capture.receiver import CaptureResult, RawCapture, ReceiverConfig
+from rfobserver.capture.tuning import TuneInfo
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,7 @@ class MockReceiver:
         # Synthetic data never overflows; same attributes as Receiver.
         self.last_gaps: list[tuple[int, int]] = []
         self.last_device_time: float | None = None  # no device clock
+        self.last_tune: TuneInfo | None = None
         self.overflow_events = 0
         self.overflow_lost_samples = 0
 
@@ -90,7 +92,18 @@ class MockReceiver:
     def start_streaming(self, center_freq_hz: int) -> None:
         self._streaming = True
         self._stream_center_freq = center_freq_hz
+        self.last_tune = TuneInfo(
+            requested_hz=int(center_freq_hz),
+            center_freq_hz=float(center_freq_hz),
+            lo_locked=None,
+            lo_lock_ms=None,
+            locked_device_time=None,
+            locked_host_time=time.time(),
+        )
         logger.info("MockReceiver started streaming at %d Hz", center_freq_hz)
+
+    def rx_freq_range(self) -> tuple[float, float]:
+        return (0.0, 1e12)
 
     def recv_chunk(self, out_buf: np.ndarray[Any, np.dtype[Any]]) -> int:
         """Fill *out_buf* (int32, SC16) with synthetic samples.

@@ -142,8 +142,14 @@ def test_start_and_stop_streaming_reset_gap_tracking(
     rx.usrp = SimpleNamespace(
         set_rx_freq=lambda *a: None,
         get_rx_sensor=lambda *a: SimpleNamespace(to_bool=lambda: True),
+        get_rx_freq=lambda *a: 915_000_000.0,
+        get_time_now=lambda: SimpleNamespace(get_real_secs=lambda: 1.0),
     )
-    rx.rx_streamer = SimpleNamespace(issue_stream_cmd=lambda cmd: None)
+    rx.rx_streamer = SimpleNamespace(
+        issue_stream_cmd=lambda cmd: None,
+        get_max_num_samps=lambda: 8,
+        recv=lambda buf, md, timeout: 0,
+    )
     rx.start_streaming(915_000_000)
     rx.stop_streaming()
     assert calls == ["reset", "reset"]

@@ -73,6 +73,9 @@ class FakeLib:
         self.freq = f
         return 0
 
+    def rtlsdr_get_center_freq(self, dev: Any) -> int:
+        return self.freq
+
     def rtlsdr_read_async(self, dev: Any, cb: Any, ctx: Any, n: int, length: int) -> int:
         for block in self.blocks:
             buf = (ctypes.c_ubyte * len(block)).from_buffer_copy(block)

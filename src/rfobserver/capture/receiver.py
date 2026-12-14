@@ -20,7 +20,12 @@ from typing import Any, Protocol
 
 import numpy as np
 
+from rfobserver.capture.tuning import TuneInfo
+
 logger = logging.getLogger(__name__)
+
+_LO_LOCK_MAX_WAIT_SEC = 1.0
+_DRAIN_MAX_SEC = 1.0
 
 
 @dataclass
@@ -68,6 +73,10 @@ class IReceiver(Protocol):
     # Device time (seconds) of the last recv_chunk()'s first sample, or None
     # when the receiver has no clock (see capture/clock.py).
     last_device_time: float | None
+    # What the last start_streaming() tuned to (None before the first call).
+    last_tune: TuneInfo | None
+
+    def rx_freq_range(self) -> tuple[float, float]: ...
 
     # Lifecycle
     def initialize(self) -> None: ...
@@ -102,6 +111,8 @@ class Receiver:
         self.overflow_events = 0
         self.overflow_lost_samples = 0
         self.last_device_time: float | None = None
+        self.last_tune: TuneInfo | None = None
+        self._drain_buf: np.ndarray | None = None
         self._stream_rate = float(receiver_config.bandwidth_hz)
         self._next_tick: int | None = None
 
@@ -112,6 +123,14 @@ class Receiver:
     @property
     def config(self) -> ReceiverConfig:
         return self._config
+
+    def rx_freq_range(self) -> tuple[float, float]:
+        """Tunable RX range in Hz; a generic USRP range when no device is open."""
+        usrp = self.usrp
+        if usrp is None:
+            return (70e6, 6e9)
+        rng = usrp.get_rx_freq_range(0)
+        return (float(rng.start()), float(rng.stop()))
 
     def initialize(self) -> None:
         import uhd
@@ -233,12 +252,27 @@ class Receiver:
             self.usrp.set_rx_freq(uhd.libpyuhd.types.tune_request(center_freq_hz), 0)
 
             # Wait for LO lock
-            max_wait = 1.0
+            max_wait = _LO_LOCK_MAX_WAIT_SEC
             start = time.monotonic()
+            locked = True
             while not self.usrp.get_rx_sensor("lo_locked", 0).to_bool():
                 if time.monotonic() - start > max_wait:
                     logger.error("LO failed to lock within %.1fs", max_wait)
+                    locked = False
                     break
+            lo_lock_ms = (time.monotonic() - start) * 1000.0
+
+            # Read the tune state after lock and before the stream starts.
+            actual_hz = float(self.usrp.get_rx_freq(0))
+            device_time = float(self.usrp.get_time_now().get_real_secs())
+            self.last_tune = TuneInfo(
+                requested_hz=int(center_freq_hz),
+                center_freq_hz=actual_hz,
+                lo_locked=locked,
+                lo_lock_ms=lo_lock_ms,
+                locked_device_time=device_time,
+                locked_host_time=time.time(),
+            )
 
             self._reset_gap_tracking()
             stream_cmd = uhd.types.StreamCMD(uhd.types.StreamMode.start_cont)
@@ -295,8 +329,26 @@ class Receiver:
         self.last_device_time = first_time
         return total
 
+    def _drain(self) -> None:
+        """Read out packets still queued after stop_cont.
+
+        Without this, samples from the old frequency would be read after the
+        next start (measured: up to 9k samples at 26 Msps, 265k at 56 Msps).
+        """
+        import uhd
+
+        assert self.rx_streamer is not None
+        if self._drain_buf is None:
+            self._drain_buf = np.zeros(self.rx_streamer.get_max_num_samps(), dtype=np.int32)
+        md = uhd.types.RXMetadata()
+        deadline = time.monotonic() + _DRAIN_MAX_SEC
+        while self.rx_streamer.recv(self._drain_buf, md, 0.01) > 0:
+            if time.monotonic() > deadline:
+                logger.warning("Stream drain did not finish within %.1fs", _DRAIN_MAX_SEC)
+                break
+
     def stop_streaming(self) -> None:
-        """Stop the continuous stream."""
+        """Stop the continuous stream and drain samples still in flight."""
         import uhd
 
         assert self.rx_streamer is not None
@@ -304,6 +356,7 @@ class Receiver:
         stream_cmd = uhd.types.StreamCMD(uhd.types.StreamMode.stop_cont)
         stream_cmd.stream_now = True
         self.rx_streamer.issue_stream_cmd(stream_cmd)
+        self._drain()
         self._streaming = False
         self._reset_gap_tracking()
         logger.info("Stopped continuous streaming")

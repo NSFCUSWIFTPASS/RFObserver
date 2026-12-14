@@ -54,6 +54,7 @@ class FileReplayReceiver(MockReceiver):
     ) -> None:
         super().__init__(receiver_config=receiver_config)
         self._cap = capture
+        self.last_tune = None  # a replay has no hardware to tune
         self._serial = "REPLAY"
         self._pos = 0  # sample index into the capture
         self._n = (
@@ -92,6 +93,10 @@ class FileReplayReceiver(MockReceiver):
             self._drain_sd = float(np.percentile(mag, 20)) / 1.253 or 100.0
         else:
             self._drain_sd = 100.0
+
+    def start_streaming(self, center_freq_hz: int) -> None:
+        super().start_streaming(center_freq_hz)
+        self.last_tune = None
 
     @property
     def exhausted(self) -> bool:

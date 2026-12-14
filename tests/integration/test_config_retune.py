@@ -141,3 +141,32 @@ async def test_health_has_tuning(live_app: LiveApp) -> None:
     body = (await client.get("/api/health")).json()
     assert body["tuning"]["center_freq_hz"] == 915e6
     assert set(body["tuning"]) == set(processor.tuning_status())
+
+
+@pytest.mark.asyncio
+async def test_failed_retune_persists_other_edits(live_app: LiveApp) -> None:
+    client, processor, cfg = live_app
+    real = MockReceiver.start_streaming
+
+    def flaky(self: MockReceiver, center_freq_hz: int) -> None:
+        if center_freq_hz == 2_450_000_000:
+            raise RuntimeError("tune failed")
+        real(self, center_freq_hz)
+
+    with patch.object(MockReceiver, "start_streaming", flaky):
+        r = await client.post(
+            "/config/apply",
+            json={
+                "zms_monitor_name": "edited-name",
+                "latitude": 40.8,
+                "frequency_start": 2450000000,
+                "frequency_end": 2450000000,
+            },
+        )
+    assert r.status_code == 502, r.text
+    assert cfg.FREQUENCY_START == 915_000_000
+    env = Path(".env").read_text()
+    assert "edited-name" in env
+    assert "40.8" in env
+    assert "2450000000" not in env
+    assert "RFOBS_FREQUENCY_START=915000000" in env

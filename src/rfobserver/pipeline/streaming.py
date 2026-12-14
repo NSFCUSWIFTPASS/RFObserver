@@ -2228,6 +2228,11 @@ class StreamingProcessor:
                 except Exception:
                     logger.exception("Restoring the frequency failed; full reconfigure")
                     retuned_freq = None
+                    # The route reverts these on the error result; do it first so
+                    # the full reconfigure does not tune to the failed target.
+                    if previous is not None:
+                        object.__setattr__(self._settings, "FREQUENCY_START", int(previous))
+                        object.__setattr__(self._settings, "FREQUENCY_END", int(previous))
                     self._config_generation += 1
                     self._resolve_tune_waiters(
                         waiters,

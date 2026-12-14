@@ -105,8 +105,8 @@ def _rx_range(request: Request) -> tuple[float, float]:
         try:
             lo, hi = rx.rx_freq_range()
             return float(lo), float(hi)
-        except (TypeError, ValueError):
-            pass
+        except Exception:
+            logger.debug("rx_freq_range() failed; using the static range", exc_info=True)
     settings = request.app.state.settings
     if settings.MOCK_RECEIVER:
         return (0.0, 1e12)
@@ -424,6 +424,10 @@ async def apply_config(request: Request) -> dict[str, Any]:
         if result.error:
             object.__setattr__(settings, "FREQUENCY_START", old_start)
             object.__setattr__(settings, "FREQUENCY_END", old_end)
+            # The body's other edits stay applied in memory, so persist them too
+            # (with the old frequency).
+            if not replaying:
+                _persist_settings(settings)
             raise HTTPException(status_code=502, detail=f"Retune failed: {result.error}")
         _persist_settings(settings)
         logger.info("Config applied (retune): %s", changed)

@@ -224,10 +224,15 @@ async def test_retune_double_failure_falls_back_to_reconfigure(
 
     monkeypatch.setattr(rx, "start_streaming", flaky)
     gen = proc._config_generation
+    # As the route does before calling retune().
+    object.__setattr__(proc._settings, "FREQUENCY_START", F1)
+    object.__setattr__(proc._settings, "FREQUENCY_END", F1)
     res = await asyncio.wait_for(proc.retune(F1), 5.0)
 
     assert res.applied == "reconfigure"
     assert res.error is not None
+    assert proc._settings.FREQUENCY_START == F0
+    assert proc._settings.FREQUENCY_END == F0
     assert proc._config_generation == gen + 1
     await _wait_for_chunks(proc, 3)
     assert proc._tuned_hz == F0

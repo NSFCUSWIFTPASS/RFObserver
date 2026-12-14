@@ -94,6 +94,40 @@ def _persist_settings(settings: Any) -> None:
         logger.warning("Failed to persist settings to %s", env_path)
 
 
+def _rx_range(request: Request) -> tuple[float, float]:
+    """Tunable RX range: the open receiver's, else the static one for the selected type."""
+    supervisor = getattr(request.app.state, "supervisor", None)
+    processor = getattr(request.app.state, "processor", None)
+    rx = getattr(supervisor, "receiver", None)
+    if rx is None:
+        rx = getattr(processor, "_receiver", None)
+    if rx is not None and hasattr(rx, "rx_freq_range"):
+        try:
+            lo, hi = rx.rx_freq_range()
+            return float(lo), float(hi)
+        except (TypeError, ValueError):
+            pass
+    settings = request.app.state.settings
+    if settings.MOCK_RECEIVER:
+        return (0.0, 1e12)
+    if settings.RECEIVER == "rtlsdr":
+        return (24e6, 1.766e9)
+    return (70e6, 6e9)
+
+
+def _fmt_hz(v: float) -> str:
+    if v >= 1e9:
+        return f"{v / 1e9:g}e9"
+    if v >= 1e6:
+        return f"{v / 1e6:g}e6"
+    return f"{v:g}"
+
+
+def _is_single(start: int, end: int, step: int) -> bool:
+    """True when the frequency list collapses to one entry (one fixed tuning)."""
+    return step <= 0 or end <= start
+
+
 @router.post("/apply")
 async def apply_config(request: Request) -> dict[str, Any]:
     """Apply configuration changes to the running pipeline."""
@@ -226,6 +260,27 @@ async def apply_config(request: Request) -> dict[str, Any]:
             detail="Scale Min must be less than Scale Max",
         )
 
+    # Reject an out-of-range frequency before anything is mutated.
+    if "frequency_start" in body or "frequency_end" in body:
+        lo, hi = _rx_range(request)
+        for key in ("frequency_start", "frequency_end"):
+            if key not in body:
+                continue
+            try:
+                hz = int(body[key])
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid value for {key}") from exc
+            if not lo <= hz <= hi:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{key} {hz} Hz is outside this receiver's range "
+                    f"({_fmt_hz(lo)}-{_fmt_hz(hi)} Hz)",
+                )
+
+    old_start = settings.FREQUENCY_START
+    old_end = settings.FREQUENCY_END
+    old_step = settings.FREQUENCY_STEP
+
     changed = []
     for form_key, (attr, cast) in field_map.items():
         if form_key not in body:
@@ -345,7 +400,36 @@ async def apply_config(request: Request) -> dict[str, Any]:
     if zone is not None and {"LATITUDE", "LONGITUDE"} & set(changed):
         zone.refresh(settings)
 
-    if pipeline_fields & set(changed) and processor is not None:
+    pipeline_changed = pipeline_fields & set(changed)
+    freq_only = bool(pipeline_changed) and pipeline_changed <= {"FREQUENCY_START", "FREQUENCY_END"}
+    retune_fn = getattr(processor, "retune", None)
+    fast_path = (
+        freq_only
+        and retune_fn is not None
+        and not replaying
+        and _is_single(old_start, old_end, old_step)
+        and _is_single(settings.FREQUENCY_START, settings.FREQUENCY_END, settings.FREQUENCY_STEP)
+    )
+
+    if fast_path and retune_fn is not None:
+        try:
+            result = await retune_fn(settings.FREQUENCY_START, timeout_sec=5.0)
+        except TimeoutError as exc:
+            # The tune is not cancelled: the radio still moves, so keep the target.
+            _persist_settings(settings)
+            raise HTTPException(
+                status_code=504,
+                detail="Retune did not complete within 5 s; see /api/health tuning",
+            ) from exc
+        if result.error:
+            object.__setattr__(settings, "FREQUENCY_START", old_start)
+            object.__setattr__(settings, "FREQUENCY_END", old_end)
+            raise HTTPException(status_code=502, detail=f"Retune failed: {result.error}")
+        _persist_settings(settings)
+        logger.info("Config applied (retune): %s", changed)
+        return {"status": "ok", "changed": changed, "retune": result.to_dict()}
+
+    if pipeline_changed and processor is not None:
         reconfigure = getattr(processor, "reconfigure", None)
         if reconfigure is not None:
             reconfigure()
@@ -360,4 +444,7 @@ async def apply_config(request: Request) -> dict[str, Any]:
         _persist_settings(settings)
 
     logger.info("Config applied: %s", changed)
-    return {"status": "ok", "changed": changed}
+    out: dict[str, Any] = {"status": "ok", "changed": changed}
+    if processor is None and freq_only:
+        out["retune"] = {"applied": "settings"}
+    return out

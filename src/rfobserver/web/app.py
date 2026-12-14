@@ -158,6 +158,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             body["sdr_temperature"] = reading.to_health() if reading is not None else None
             if proc is not None and hasattr(proc, "isolation_status"):
                 body["isolation"] = proc.isolation_status()
+            if proc is not None and hasattr(proc, "tuning_status"):
+                body["tuning"] = proc.tuning_status()
             if proc is not None and hasattr(proc, "tone_detector_status"):
                 body["tone_detector"] = proc.tone_detector_status()
         hs = high_sensitivity.status(app)

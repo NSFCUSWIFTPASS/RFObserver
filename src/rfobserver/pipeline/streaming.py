@@ -2780,6 +2780,12 @@ class StreamingProcessor:
         pre_data, pre_end = ring.read_tail_with_position(int(s.TRIGGER_PRE_SEC * s.BANDWIDTH))
         t_read = time.time()
         pre_start = pre_end - len(pre_data)
+        # Nothing spans a retune: samples before the latest boundary in the
+        # pre-roll were captured at the old tuning, so the file starts at it.
+        b = ring.boundary_in(pre_start, pre_end)
+        if b is not None:
+            pre_data = pre_data[b - pre_start :]
+            pre_start = b
         # Take only the buffered grid rows that actually cover this recording's
         # IQ. Grids reach the pre-buffer behind the chunk queue and worker pool,
         # so when that latency exceeds TRIGGER_PRE_SEC (the field default of

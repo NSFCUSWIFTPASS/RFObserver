@@ -907,6 +907,13 @@ class StreamingProcessor:
         # Display calibration snapshotted when recording begins, baked into the
         # .npz so the capture viewer can show the same dBm/Hz the live view did.
         self._recording_cal_offset: float | None = None
+        # The frequency the receiver is streaming at (set by the receiver
+        # thread whenever it starts streaming), and the one a recording began
+        # at: its metadata, DB row and grid label come from the data, not from
+        # settings when it finishes.
+        _freqs = self._build_frequency_list()
+        self._tuned_hz: int = int(_freqs[0] if _freqs else settings.FREQUENCY_START)
+        self._recording_center_hz: int = self._tuned_hz
         # New raw-grid streaming state. Disk mode hands rows to the writer
         # thread via the tagged queue (bounded RAM); RAM mode still uses
         # _recording_grids but is bounded by the RAM-derived _effective_max_sec
@@ -2013,6 +2020,7 @@ class StreamingProcessor:
                 self._receiver.stop_streaming()
             self._receiver.start_streaming(target_freq)
             current_streaming_freq = target_freq
+            self._tuned_hz = int(target_freq)
 
         def _ensure_stopped() -> None:
             nonlocal current_streaming_freq
@@ -2143,7 +2151,7 @@ class StreamingProcessor:
                         if self._drop_on_overflow:
                             try:
                                 self._chunk_queue.put_nowait(
-                                    (buf, recv_time, chunk_start, capture_time)
+                                    (buf, recv_time, chunk_start, capture_time, center_freq)
                                 )
                             except queue.Full:
                                 self._dropped_chunks += 1
@@ -2153,7 +2161,8 @@ class StreamingProcessor:
                             while self._running:
                                 try:
                                     self._chunk_queue.put(
-                                        (buf, recv_time, chunk_start, capture_time), timeout=0.1
+                                        (buf, recv_time, chunk_start, capture_time, center_freq),
+                                        timeout=0.1,
                                     )
                                     break
                                 except queue.Full:
@@ -2483,6 +2492,7 @@ class StreamingProcessor:
         self._recording_freq_axis = None
         self._recording_time_res = 0.0
         self._recording_cal_offset = self._settings.CAL_OFFSET_DB
+        self._recording_center_hz = self._tuned_hz
         self._grid_rows = 0
         self._grid_dropped = 0
         self._grid_min = float("inf")
@@ -2931,7 +2941,7 @@ class StreamingProcessor:
                     rows=self._grid_rows,
                     num_bins=int(self._recording_freq_axis.shape[0]),
                     time_resolution_s=self._recording_time_res,
-                    center_freq_hz=self._settings.FREQUENCY_START,
+                    center_freq_hz=self._recording_center_hz,
                     bandwidth_hz=self._settings.BANDWIDTH,
                     freq_axis=self._recording_freq_axis,
                     grid_min=(0.0 if self._grid_min == float("inf") else self._grid_min),
@@ -3236,7 +3246,7 @@ class StreamingProcessor:
             "file": filename,
             "format": "sc16",
             "sample_rate_hz": sample_rate_hz,
-            "center_freq_hz": s.FREQUENCY_START,
+            "center_freq_hz": self._recording_center_hz,
             "bandwidth_hz": sample_rate_hz,
             "gain_db": gain_db,
             "start_time": start_dt.isoformat(),
@@ -3308,7 +3318,7 @@ class StreamingProcessor:
                         start_time=start_dt,
                         stop_time=stop_dt,
                         duration_sec=round(signal_duration, 3),
-                        sdr_center_freq_hz=float(s.FREQUENCY_START),
+                        sdr_center_freq_hz=float(self._recording_center_hz),
                         sample_rate_hz=float(s.BANDWIDTH),
                         gain_db=float(s.GAIN),
                         total_samples=total_samples,
@@ -3520,8 +3530,6 @@ class StreamingProcessor:
         """Pull chunks, submit to worker pool, collect results in order."""
         s = self._settings
         grid_config = self._make_grid_config()
-        freqs = self._build_frequency_list()
-        center_freq = freqs[0] if freqs else s.FREQUENCY_START
         my_gen = self._config_generation
 
         capture_num = 0
@@ -3549,8 +3557,6 @@ class StreamingProcessor:
                 if self._config_generation != my_gen:
                     my_gen = self._config_generation
                     grid_config = self._make_grid_config()
-                    freqs = self._build_frequency_list()
-                    center_freq = freqs[0] if freqs else s.FREQUENCY_START
                     logger.info("Dispatch loop reconfigured (bins=%d)", s.NUM_FFT_BINS)
 
                 # Drain completed futures before accepting more work
@@ -3570,7 +3576,9 @@ class StreamingProcessor:
                 if item is _STOP:
                     break
 
-                sc16_buf, recv_time, chunk_start, capture_time = item
+                # Each chunk carries the frequency it was received at: a chunk
+                # queued before a reconfigure keeps its own label.
+                sc16_buf, recv_time, chunk_start, capture_time, center_freq = item
                 capture_num += 1
 
                 # Too many in flight: drop (live) or, in lossless mode, block on
@@ -3858,9 +3866,15 @@ class StreamingProcessor:
                     logger.info("Burst detection: frequency axis changed; new window")
                     rolling_detector = None
 
+                # A grid from another centre (a retune) starts a fresh window
+                # labelled with the grid's own frequency.
+                if rolling_detector is not None and float(freq_hz) != float(
+                    rolling_detector._center_freq_hz
+                ):
+                    logger.info("Burst detection: centre changed; new window")
+                    rolling_detector = None
+
                 if rolling_detector is None:
-                    freqs = self._build_frequency_list()
-                    center_freq = freqs[0] if freqs else s.FREQUENCY_START
                     if len(psd_grid.time_axis) > 1:
                         time_res_s = psd_grid.time_axis[1] - psd_grid.time_axis[0]
                     else:
@@ -3870,7 +3884,7 @@ class StreamingProcessor:
                         eval_interval_rows=s.BURST_EVAL_INTERVAL_ROWS,
                         num_bins=s.NUM_FFT_BINS,
                         burst_config=burst_config,
-                        center_freq_hz=float(center_freq),
+                        center_freq_hz=float(freq_hz),
                         freq_axis=psd_grid.freq_axis,
                         time_resolution_s=time_res_s,
                     )

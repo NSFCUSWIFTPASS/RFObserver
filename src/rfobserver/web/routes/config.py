@@ -221,6 +221,7 @@ async def apply_config(request: Request, background_tasks: BackgroundTasks) -> d
         "zms_attribution_timeout_sec": ("ZMS_ATTRIBUTION_TIMEOUT_SEC", float),
         "zms_annotation_queue_max": ("ZMS_ANNOTATION_QUEUE_MAX", int),
         "zms_annotation_decoders": ("ZMS_ANNOTATION_DECODERS", str),
+        "zms_annotation_metric_id": ("ZMS_ANNOTATION_METRIC_ID", lambda raw: str(raw).strip()),
     }
 
     # Tokens are SecretStr and use a "(unchanged)" placeholder in the UI;
@@ -240,6 +241,7 @@ async def apply_config(request: Request, background_tasks: BackgroundTasks) -> d
         "PSD_SCALE_MIN_DB",
         "PSD_SCALE_MAX_DB",
         "ZMS_INTERFERENCE_THRESHOLD_DB",
+        "ZMS_ANNOTATION_METRIC_ID",
     }
 
     # Reject an inverted display scale (Min >= Max) up front, before any

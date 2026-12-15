@@ -7,7 +7,9 @@ A burst waits for its attribution outcome (or the attribution timeout); the
 rest are counted as filtered and not sent.
 Bursts are batched per observation: one POST when ``ZMS_ANNOTATION_BATCH`` of
 an observation's bursts are ready, or ``ZMS_ANNOTATION_FLUSH_SEC`` after the
-first one became ready. Everything here runs on the event loop.
+first one became ready. With ``ZMS_ANNOTATION_METRIC_ID`` set, each annotation
+also targets that OpenZMS metric, so OpenZMS stores it as a time-series Value.
+Everything here runs on the event loop.
 Design: docs/superpowers/specs/2026-10-20-zms-burst-annotations-design.md
 """
 
@@ -34,6 +36,26 @@ logger = logging.getLogger(__name__)
 
 ANNOTATION_TYPE = "rfobs-burst"
 VALUE_SCHEMA = "rfobs-burst/v1"
+
+# Schema of the OpenZMS metric bursts are mapped into (ZMS_ANNOTATION_METRIC_ID).
+# OpenZMS's generic mapper fills each property from the first key of that name
+# in the annotation's value, depth first, so "model" comes from
+# value.attribution.model. Only fields every sent burst carries are required:
+# one burst failing the schema fails its whole batch.
+BURST_METRIC_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["center_freq_hz", "bandwidth_hz", "peak_power_db", "duration_ms"],
+    "properties": {
+        "center_freq_hz": {"type": "number"},
+        "peak_freq_hz": {"type": "number"},
+        "bandwidth_hz": {"type": "number"},
+        "peak_power_db": {"type": "number"},
+        "peak_snr_db": {"type": "number"},
+        "duration_ms": {"type": "number"},
+        "model": {"type": "string"},
+        "burst_id": {"type": "string"},
+    },
+}
 
 # A window is forgotten this long after it closes; a burst no window has
 # covered this long after its detection is dropped.
@@ -115,11 +137,14 @@ def attribution_object(
     return obj
 
 
-def burst_annotation(burst: BurstFingerprint, attribution: dict[str, Any]) -> dict[str, Any]:
-    """One burst as a native OpenZMS annotation."""
+def burst_annotation(
+    burst: BurstFingerprint, attribution: dict[str, Any], *, metric_id: str | None = None
+) -> dict[str, Any]:
+    """One burst as a native OpenZMS annotation; with ``metric_id``, OpenZMS
+    also maps it to a time-series Value of that metric."""
     half = burst.bandwidth_hz / 2.0
     name = attribution.get("model") if attribution.get("status") == "decoded" else None
-    return {
+    ann: dict[str, Any] = {
         "type": ANNOTATION_TYPE,
         "name": name or "burst",
         "min_freq": int(round(burst.center_freq_hz - half)),
@@ -138,6 +163,9 @@ def burst_annotation(burst: BurstFingerprint, attribution: dict[str, Any]) -> di
             "attribution": attribution,
         },
     }
+    if metric_id:
+        ann["metrics"] = [{"metric_id": metric_id}]
+    return ann
 
 
 @dataclass(eq=False)
@@ -398,12 +426,15 @@ class AnnotationSender:
             return
         live = [b for b in ready.bursts if not b.gone]
         n = self._batch()
+        metric_id = self._s.ZMS_ANNOTATION_METRIC_ID
         for i in range(0, len(live), n):
             chunk = live[i : i + n]
             for b in chunk:
                 b.gone = True
                 self._bursts.pop(b.burst.burst_id, None)
-            anns = [burst_annotation(b.burst, b.attribution or {}) for b in chunk]
+            anns = [
+                burst_annotation(b.burst, b.attribution or {}, metric_id=metric_id) for b in chunk
+            ]
             task = asyncio.create_task(self._send(observation_id, anns))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)

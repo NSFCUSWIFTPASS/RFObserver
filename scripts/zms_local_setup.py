@@ -1,10 +1,13 @@
 """Create what a local OpenZMS dev stack needs before an RFObserver sensor can
 submit to it: a ZMC location, radio, rx radio port and monitor (element token),
-a DST metric (element token), and a DST disk volume and volume policy (admin
-token). Tokens are read from the deploy compose file. Prints the RFOBS_ZMS_*
-settings to use. Not idempotent: run once per fresh stack.
+a DST metric (element token), the rfobs-burst metric burst annotations map
+into, and a DST disk volume and volume policy (admin token). Tokens are read
+from the deploy compose file. Prints the RFOBS_ZMS_* settings to use. Not
+idempotent: run once per fresh stack. --burst-metric-only adds just the
+rfobs-burst metric to a stack set up before it existed.
 
-    PYTHONPATH= .venv/bin/python scripts/zms_local_setup.py [path/to/docker-compose.yml]
+    PYTHONPATH= .venv/bin/python scripts/zms_local_setup.py [--burst-metric-only] \
+        [path/to/docker-compose.yml]
 
 Endpoints are the local dev stack's defaults (identity 3200, ZMC 3210, DST 3220).
 See docs/debugging/2026-11-05_zms-observations-local-openzms.md for why each
@@ -18,9 +21,11 @@ from pathlib import Path
 
 import httpx
 
-COMPOSE = Path(
-    sys.argv[1] if len(sys.argv) > 1 else "~/GitHub/zms/deploy/docker-compose.yml"
-).expanduser()
+from rfobserver.zms.annotations import BURST_METRIC_SCHEMA
+
+args = [a for a in sys.argv[1:] if a != "--burst-metric-only"]
+BURST_ONLY = len(args) != len(sys.argv) - 1
+COMPOSE = Path(args[0] if args else "~/GitHub/zms/deploy/docker-compose.yml").expanduser()
 txt = COMPOSE.read_text()
 
 
@@ -48,6 +53,26 @@ eid = next(
     for rb in me["role_bindings"]
     if rb["role_binding"].get("element_id")
 )
+
+
+def burst_metric() -> dict:
+    return call(
+        "POST",
+        f"{DST}/metrics",
+        ELEM,
+        {
+            "name": "rfobs-burst",
+            "description": "RFObserver burst annotations (zms/annotations.py)",
+            "element_id": eid,
+            "unit": "dB",
+            "schema": BURST_METRIC_SCHEMA,
+        },
+    )
+
+
+if BURST_ONLY:
+    print(f"RFOBS_ZMS_ANNOTATION_METRIC_ID={burst_metric()['id']}")
+    sys.exit(0)
 loc = call(
     "POST",
     f"{ZMC}/locations",
@@ -96,6 +121,7 @@ metric = call(
     ELEM,
     {"name": "rfobs-window-stats", "element_id": eid, "unit": "dB", "schema": schema},
 )
+bmetric = burst_metric()
 vol = call(
     "POST",
     f"{DST}/volumes",
@@ -114,6 +140,7 @@ print(
             "element_id": eid,
             "monitor_id": mon["id"],
             "metric_id": metric["id"],
+            "burst_metric_id": bmetric["id"],
             "volume_id": vol["id"],
             "policy_id": pol["id"],
         },
@@ -121,5 +148,5 @@ print(
     )
 )
 print(
-    f"RFOBS_ZMS_ZMC_HTTP={ZMC}\nRFOBS_ZMS_DST_HTTP={DST}\nRFOBS_ZMS_IDENTITY_HTTP={IDN}\nRFOBS_ZMS_TOKEN={ELEM}\nRFOBS_ZMS_MONITOR_ID={mon['id']}\nRFOBS_ZMS_METRIC_ID={metric['id']}"
+    f"RFOBS_ZMS_ZMC_HTTP={ZMC}\nRFOBS_ZMS_DST_HTTP={DST}\nRFOBS_ZMS_IDENTITY_HTTP={IDN}\nRFOBS_ZMS_TOKEN={ELEM}\nRFOBS_ZMS_MONITOR_ID={mon['id']}\nRFOBS_ZMS_METRIC_ID={metric['id']}\nRFOBS_ZMS_ANNOTATION_METRIC_ID={bmetric['id']}"
 )

@@ -232,4 +232,9 @@ would dominate. They stay in the sensor's database.
 - Retrying failed observations, and sensor-set observation ids (OpenZMS supports neither for
   this path yet).
 - Mapping annotations into OpenZMS time series (`metrics`); possible later with no change to
-  the sender beyond adding the target.
+  the sender beyond adding the target. **Added 2026-12-15:** opt-in `ZMS_ANNOTATION_METRIC_ID`
+  adds `metrics: [{"metric_id": ...}]` to every annotation; the `rfobs-burst` metric's schema is
+  `BURST_METRIC_SCHEMA` in `zms/annotations.py` (OpenZMS's generic mapper, zms-dst e46638a).
+  Tested on the local stack: values carry every schema field, a null optional field is left
+  out, one burst failing the schema fails its whole batch (400), and each value's time is the
+  observation's start, not the burst's.

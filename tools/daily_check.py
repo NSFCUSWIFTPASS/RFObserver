@@ -52,6 +52,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import shlex
 import statistics
 import subprocess
@@ -67,10 +68,18 @@ from typing import Any
 # ssm-tx: EIRP (dBm) = TX gain (dB) - 81.8 (8 dBm at the 89.8 dB maximum).
 EIRP_AT_ZERO_GAIN = -81.8
 MAX_GAIN_DB = 89.8
-# The SSM band (ssm_config.yaml: 83 channels, 902.6 to 927.2 MHz).
+# The SSM hop plan (ssm_config.yaml: 83 channels 300 kHz apart, 902.6 to
+# 927.2 MHz at 915 MHz). Set for --center-freq in main.
+SSM_CHANNELS = 83
+SSM_SPACING_HZ = 300e3
 SSM_BAND = (902.6e6, 927.2e6)
+# The 900 MHz ISM band, where ssm-tx's own hop plan and auto-grants apply.
+ISM_900 = (902e6, 928e6)
 HOP_FREQ_TOL_HZ = 150e3
 HOP_TIME_TOL_S = 1.5
+# The tone waveform (tone_100kHz_-150kHz) is two tones, 150 kHz below and
+# 100 kHz above the centre; set for --center-freq in main.
+TONE_OFFSETS_HZ = (-150e3, 100e3)
 TONE_FREQS = (914.85e6, 915.10e6)
 # Starts the last line printed, the JSON summary a caller reads.
 RESULT_PREFIX = "DAILY_CHECK_RESULT "
@@ -126,7 +135,8 @@ def tuning_problems(ident: dict[str, Any]) -> list[str]:
         problems.append(f"tones {missing} MHz outside {lo / 1e6:.2f}-{hi / 1e6:.2f}")
     if not (lo < SSM_BAND[0] and SSM_BAND[1] < hi):
         problems.append(
-            f"SSM band 902.6-927.2 MHz not inside {lo / 1e6:.2f}-{hi / 1e6:.2f} (hops unseen)"
+            f"SSM band {SSM_BAND[0] / 1e6:.2f}-{SSM_BAND[1] / 1e6:.2f} MHz not inside "
+            f"{lo / 1e6:.2f}-{hi / 1e6:.2f} (hops unseen)"
         )
     return problems
 
@@ -325,10 +335,17 @@ class Tx:
         return best[1]
 
 
-def ssm_tx_flags(grant_id: str | None, sim: bool) -> str:
-    """Standalone (--no-zms), or under a grant the caller holds and releases.
-    --stop-on-revoke: exit if the grant is revoked, rather than request one."""
-    flags = f"--grant-id {shlex.quote(grant_id)} --stop-on-revoke" if grant_id else "--no-zms"
+def ssm_tx_flags(grant_id: str | None, sim: bool, zms_auto: bool = False) -> str:
+    """Standalone (--no-zms), under a grant the caller holds and releases, or
+    (zms_auto) ssm-tx's normal mode: each run requests its own grant and
+    releases it at exit. --stop-on-revoke: exit if the grant is revoked,
+    rather than request one."""
+    if grant_id:
+        flags = f"--grant-id {shlex.quote(grant_id)} --stop-on-revoke"
+    elif zms_auto:
+        flags = "--stop-on-revoke"
+    else:
+        flags = "--no-zms"
     return f"{flags} --sim" if sim else flags
 
 
@@ -339,7 +356,10 @@ def expand(path: str) -> str:
     return shlex.quote(path)
 
 
-def stage(tx: Tx, seq: dict[str, Any], waveforms: Path, gains: list[float]) -> None:
+def stage(
+    tx: Tx, seq: dict[str, Any], waveforms: Path, gains: list[float], replan: bool = False
+) -> None:
+    """replan: hop over SSM_BAND rather than ssm-tx's own 900 MHz plan."""
     tx.check(f"mkdir -p {shlex.quote(tx.dir)}")
     files = sorted({s["file"] for s in seq["segments"] if "file" in s})
     for f in files:
@@ -356,7 +376,12 @@ def stage(tx: Tx, seq: dict[str, Any], waveforms: Path, gains: list[float]) -> N
             f"c['rf']['tx_gain'] = {g!r}\n"
             "c['hopping']['epoch_limit'] = 1\n"
             "c['hopping']['continuous'] = True\n"
-            "c['logging']['level'] = 'DEBUG'\n"
+            + (
+                f"c['rf']['freq_start'] = {SSM_BAND[0]!r}\nc['rf']['freq_stop'] = {SSM_BAND[1]!r}\n"
+                if replan
+                else ""
+            )
+            + "c['logging']['level'] = 'DEBUG'\n"
             "c['logging']['log_transmissions'] = True\n"
             f"c['logging']['log_file'] = 'epoch_g{g:g}.log'\n"
             f"yaml.safe_dump(c, open('epoch_g{g:g}.yaml', 'w'))\n"
@@ -377,16 +402,37 @@ def ssm_log_times(text: str) -> list[tuple[float, str]]:
     return out
 
 
-def run_tones(tx: Tx, center: float, rate: float, t0: float, timeout: float) -> dict[str, Any]:
-    start = datetime.fromtimestamp(t0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def remote_limit(timeout: float) -> str:
+    """Stop ssm-tx on the TX host (SIGTERM, exit 124) before the local ssh
+    times out, so a run that stalls (an OpenZMS grant that keeps being denied
+    and retried) does not outlive the check."""
+    return f"timeout -s TERM {max(5, int(timeout) - 10)} "
+
+
+def iso_s(t: float) -> str:
+    """Whole-second UTC time as ssm-tx's --utc-start takes it."""
+    return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def run_tones(
+    tx: Tx, center: float, rate: float, t0: float, timeout: float, band: str | None = None
+) -> dict[str, Any]:
+    """band: "min,max,eirp" for the grant ssm-tx requests (--zms-auto). The tones
+    have no fixed power, so without it the grant comes at 0 dBm and caps the
+    steps above that."""
+    start = iso_s(t0)
+    grant = f"--band {shlex.quote(band)} " if band else ""
     cmd = (
-        f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {expand(tx.ssm_tx)} {tx.flags} "
+        f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {remote_limit(timeout)}"
+        f"{expand(tx.ssm_tx)} {tx.flags} {grant}"
         f"--iq-sequence tone_steps.json --center-freq {center:g} --sample-rate {rate:g} "
         f"--utc-start {start} > tones.log 2>&1; echo rc=$?; cat tones.log"
     )
     out = tx.run(cmd, timeout).stdout.decode(errors="replace")
     lines = ssm_log_times(out)
-    segs = [t for t, m in lines if m.startswith("Starting ")]
+    # "Starting <file> (0.1s, 81.8 dB)" or "Starting blank 0.05s", not the
+    # "Starting ZMS subscription..." of a run under a grant.
+    segs = [t for t, m in lines if re.match(r"Starting (blank \d|\S+ \()", m)]
     done = [m for _, m in lines if m.startswith("Sequence complete")]
     rc = out.split("rc=", 1)[1].split()[0] if "rc=" in out else "?"
     return {
@@ -397,20 +443,35 @@ def run_tones(tx: Tx, center: float, rate: float, t0: float, timeout: float) -> 
     }
 
 
-def run_epoch(tx: Tx, gain: float, timeout: float) -> dict[str, Any]:
+def run_epoch(
+    tx: Tx, gain: float, timeout: float, band: str | None = None, start: float | None = None
+) -> dict[str, Any]:
+    """band: "min,max" for the grant ssm-tx requests (--zms-auto away from 900 MHz,
+    where its own auto-grants do not apply); asked for at this epoch's EIRP.
+    start: the first hop's UTC time (--utc-start; ssm-tx with timed hopping,
+    PR #32). ssm-tx inits and gets its grant, then holds until then; if it is
+    ready only after that, it sends nothing and exits 1."""
     power = gain + EIRP_AT_ZERO_GAIN
+    grant = f"--band {shlex.quote(f'{band},{power:g}')} " if band else ""
+    timed = f"--utc-start {iso_s(start)} " if start else ""
     cmd = (
-        f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {expand(tx.ssm_tx)} {tx.flags} "
-        f"--config epoch_g{gain:g}.yaml --power {power:g} > epoch_g{gain:g}.out 2>&1; "
+        f"cd {shlex.quote(tx.dir)} && TZ=UTC PYTHONPATH= {remote_limit(timeout)}"
+        f"{expand(tx.ssm_tx)} {tx.flags} {grant}"
+        f"{timed}--config epoch_g{gain:g}.yaml --power {power:g} > epoch_g{gain:g}.out 2>&1; "
         f"echo rc=$?; cat epoch_g{gain:g}.log"
     )
     out = tx.run(cmd, timeout).stdout.decode(errors="replace")
     rc = out.split("rc=", 1)[1].split()[0] if "rc=" in out else "?"
     hops = []
-    start = end = None
+    began = end = ready = None
+    late = None
     for t, m in ssm_log_times(out):
-        if m.startswith("Starting transmission"):
-            start = t
+        if m.startswith("Ready; waiting"):
+            ready = t
+        elif "already passed" in m:
+            late = m
+        elif m.startswith("Starting transmission"):
+            began = t
         elif m.startswith("Epoch 1 completed"):
             end = t
         elif m.startswith("CH ") and "MHz" in m:
@@ -420,7 +481,19 @@ def run_epoch(tx: Tx, gain: float, timeout: float) -> dict[str, Any]:
             mhz = float(parts[1].split()[0])
             sent = float(parts[2].split()[1].rstrip("ms")) / 1000
             hops.append({"t_log": t, "t_air": t - sent, "freq_hz": mhz * 1e6})
-    return {"gain_db": gain, "power_dbm": power, "rc": rc, "start": start, "end": end, "hops": hops}
+    return {
+        "gain_db": gain,
+        "power_dbm": power,
+        "rc": rc,
+        "start": began,
+        "end": end,
+        "hops": hops,
+        "planned_start": start,
+        # ssm-tx logs "Ready; waiting" only when it honours --utc-start in
+        # hopping mode (0.4.7 ignores the flag there and starts at once).
+        "held": ready is not None,
+        "late": late,
+    }
 
 
 # ---------------------------------------------------------------- checks
@@ -630,7 +703,13 @@ def print_result(r: dict[str, Any]) -> None:
 
 def print_summary(ok: bool, args: argparse.Namespace, **fields: Any) -> None:
     """The last line: RESULT_PREFIX and the JSON a caller reads."""
-    summary = {"ok": ok, "sim": args.sim, "grant_id": args.grant_id, **fields}
+    summary = {
+        "ok": ok,
+        "sim": args.sim,
+        "grant_id": args.grant_id,
+        "zms_auto": args.zms_auto,
+        **fields,
+    }
     print(RESULT_PREFIX + json.dumps(summary, default=str), flush=True)
 
 
@@ -702,7 +781,19 @@ def main() -> int:
     )
     p.add_argument(
         "--grant-id",
-        help="OpenZMS grant the caller holds: ssm-tx runs under it (default: --no-zms)",
+        help="OpenZMS grant the caller holds: ssm-tx runs under it (else see --zms-auto)",
+    )
+    p.add_argument(
+        "--zms-auto",
+        action="store_true",
+        help="ssm-tx requests its own OpenZMS grant for each run (its normal mode)",
+    )
+    p.add_argument(
+        "--grant-band",
+        metavar="MIN,MAX",
+        help="with --zms-auto: the band (Hz) the grants ask for (default at 900 MHz: "
+        "902.4e6,927.4e6 for the tones, ssm-tx's own auto-grants for the SSM epochs; "
+        "required elsewhere)",
     )
     p.add_argument(
         "--sim",
@@ -715,7 +806,18 @@ def main() -> int:
         type=Path,
         help="folder with the sequence's waveform files (default: beside it)",
     )
-    p.add_argument("--center-freq", type=float, default=915e6, help="tone sequence centre (Hz)")
+    p.add_argument(
+        "--center-freq",
+        type=float,
+        default=915e6,
+        help="centre (Hz) of the tones and the SSM hops; the sensors must be tuned to it",
+    )
+    p.add_argument(
+        "--ssm-start",
+        type=float,
+        help="first SSM channel (Hz; default 902.6e6 at 915 MHz, else centred on "
+        "--center-freq); ssm-tx's hop plan is rewritten when it is not 902.6e6",
+    )
     p.add_argument(
         "--tone-offset-db", type=float, default=0.0, help="shift every tone step by this (dB)"
     )
@@ -749,6 +851,21 @@ def main() -> int:
         "--capture-ms", type=int, default=2000, help="IQ capture of the tones (ms; 0: none)"
     )
     p.add_argument(
+        "--epoch-capture-ms",
+        type=int,
+        default=0,
+        help="IQ capture of the start of each SSM epoch (ms; 0: none). Starts each "
+        "epoch at a set time with --utc-start, which needs ssm-tx with timed "
+        "hopping (PR #32; 0.4.7 ignores it)",
+    )
+    p.add_argument(
+        "--epoch-lead",
+        type=float,
+        default=40.0,
+        help="with --epoch-capture-ms: seconds from launching ssm-tx to the "
+        "epoch's first hop (scheduling, radio init and the grant)",
+    )
+    p.add_argument(
         "--min-tone-steps", type=int, default=5, help="steps each tone must show to pass"
     )
     p.add_argument(
@@ -771,6 +888,22 @@ def main() -> int:
     )
     args = p.parse_args()
 
+    global SSM_BAND, TONE_FREQS
+    TONE_FREQS = tuple(args.center_freq + o for o in TONE_OFFSETS_HZ)
+    span = (SSM_CHANNELS - 1) * SSM_SPACING_HZ
+    if args.ssm_start is None:
+        at_915 = abs(args.center_freq - 915e6) < 1e3
+        args.ssm_start = 902.6e6 if at_915 else round(args.center_freq - span / 2, -5)
+    SSM_BAND = (args.ssm_start, args.ssm_start + span)
+    replan = abs(args.ssm_start - 902.6e6) > 1.0
+    in_900 = ISM_900[0] <= args.center_freq <= ISM_900[1]
+    if args.zms_auto and not args.grant_id and not args.grant_band and not in_900:
+        p.error("--zms-auto away from 900 MHz needs --grant-band MIN,MAX")
+    tone_band = args.grant_band or "902.4e6,927.4e6"
+    # ssm-tx's auto-grants cover only 900 MHz: with --grant-band (required
+    # elsewhere) the epochs ask for that band too.
+    epoch_band = args.grant_band if (args.zms_auto and not args.grant_id) else None
+
     seq = json.loads(args.sequence.read_text())
     waveforms = args.waveforms or args.sequence.parent
     rate = float(seq["sample_rate"])
@@ -789,6 +922,13 @@ def main() -> int:
     for g in args.ssm_gains:
         if not 0 <= g <= MAX_GAIN_DB:
             sys.exit(f"--ssm-gains {g} is outside 0-{MAX_GAIN_DB} dB")
+    if args.epoch_capture_ms:
+        # Each timed epoch waits --epoch-lead, then hops for about 20 s.
+        seq_s = sum(float(s.get("dur", s.get("blank", 0.0))) for s in seq["segments"])
+        need = math.ceil(args.hs_pre + seq_s + 2 * (args.epoch_lead + 22) + 5)
+        if args.hs_seconds < need:
+            print(f"--epoch-capture-ms: high sensitivity raised to {need} s to cover both epochs")
+            args.hs_seconds = float(need)
     if not 0 < args.hs_seconds <= 300:
         sys.exit("--hs-seconds must be 1 to 300")
     seq["waveform_dir"] = "."
@@ -801,7 +941,7 @@ def main() -> int:
         args.tx_host,
         args.ssm_tx,
         f"{args.workdir.rstrip('/')}/{stamp}",
-        ssm_tx_flags(args.grant_id, args.sim),
+        ssm_tx_flags(args.grant_id, args.sim, args.zms_auto),
     )
     if tx.dir.startswith("~/"):
         tx.dir = tx.check("echo $HOME").strip() + tx.dir[1:]
@@ -851,13 +991,19 @@ def main() -> int:
         f"{steps[0]['power_dbm']} to {steps[-1]['power_dbm']} dBm), "
         f"then SSM epochs at {args.ssm_gains[0]:g} and {args.ssm_gains[1]:g} dB gain; "
         f"high sensitivity {iso(hs_start)} for {args.hs_seconds:g} s"
+        + (
+            f"; each epoch timed {args.epoch_lead:g} s after its launch, "
+            f"{args.epoch_capture_ms} ms IQ capture of its start"
+            if args.epoch_capture_ms
+            else ""
+        )
     )
     if args.dry_run:
         print_summary(True, args, dry_run=True, t0=iso(t0), skipped=skipped)
         return 0
 
     log("staging the TX host")
-    stage(tx, seq, waveforms, args.ssm_gains)
+    stage(tx, seq, waveforms, args.ssm_gains, replan=replan)
     hs_start_ms = int(hs_start * 1000)
     if args.sim:
         log("sim: scheduling nothing on the sensors")
@@ -886,16 +1032,56 @@ def main() -> int:
         log(f"scheduled {hs_id} on {', '.join(ids)} ({api.kind})")
 
     log("tones: ssm-tx waits for its --utc-start")
-    tones = run_tones(tx, args.center_freq, rate, t0, timeout=args.lead + 60)
+    band = None
+    if args.zms_auto and not args.grant_id:
+        top = max(s["power_dbm"] for s in steps if s["power_dbm"] is not None)
+        band = f"{tone_band},{top:g}"
+    tones = run_tones(tx, args.center_freq, rate, t0, timeout=args.lead + 60, band=band)
     log(
         f"  tones done (rc {tones['rc']}): "
         f"{tones['complete'][0] if tones['complete'] else tones['tail']}"
     )
+    if tones["first_segment_log"]:
+        # The radio starts after --utc-start (about 0.5 s at HCRO), longer
+        # than a 100 ms step: match the steps from when the first one began.
+        began = tones["first_segment_log"] - tx_skew
+        log(f"  first tone step began {(began - t0) * 1000:+.0f} ms from the planned start")
+        steps = tone_steps(seq, began)
+    if tones["rc"] != "0" and not args.sim:
+        # Usually an OpenZMS grant that was denied: the epochs would ask for
+        # the same band and be denied too.
+        log("ssm-tx did not send the tones: not starting the SSM epochs")
+        print_summary(False, args, t0=iso(t0), tx_ok=False, tones_rc=tones["rc"], preflight=sensors)
+        return 1
     epochs = []
-    for g in args.ssm_gains:
+    for k, g in enumerate(args.ssm_gains, 1):
         log(f"SSM epoch at {g:g} dB gain ({g + EIRP_AT_ZERO_GAIN:g} dBm)")
-        ep = run_epoch(tx, g, timeout=90)
+        start = None
+        if args.epoch_capture_ms:
+            start = math.ceil(time.time() + args.epoch_lead)
+            if not args.sim:
+                api.schedule(
+                    ids,
+                    {
+                        "id": f"daily-{stamp}-iq-epoch{k}",
+                        "start_ms": int(start * 1000) - 250,
+                        "duration_ms": args.epoch_capture_ms,
+                        "label": f"Daily check SSM epoch {k} ({g:g} dB) {stamp}",
+                    },
+                )
+            log(
+                f"  first hop at {iso(start)}"
+                + ("" if args.sim else f"; capture scheduled ({args.epoch_capture_ms} ms)")
+            )
+        ep = run_epoch(tx, g, timeout=args.epoch_lead + 90, band=epoch_band, start=start)
         log(f"  rc {ep['rc']}, {len(ep['hops'])} hops logged")
+        if start:
+            if ep["late"]:
+                log(f"  WARNING: ssm-tx was ready too late: {ep['late']} (raise --epoch-lead)")
+            elif not ep["held"]:
+                log("  WARNING: ssm-tx did not hold for --utc-start (no timed hopping)")
+            elif ep["start"]:
+                log(f"  transmission started {(ep['start'] - start) * 1000:+.0f} ms from the plan")
         epochs.append(ep)
     tx_ok = tones["rc"] == "0" and all(ep["rc"] == "0" for ep in epochs)
 
@@ -924,6 +1110,7 @@ def main() -> int:
         "tx_host": args.tx_host,
         "tx_clock_offset_s": round(tx_skew, 4),
         "grant_id": args.grant_id,
+        "zms_auto": args.zms_auto,
         "sim": args.sim,
         "tone_offset_db": args.tone_offset_db,
         "sensors": sensors,

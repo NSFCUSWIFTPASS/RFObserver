@@ -177,7 +177,16 @@ async def test_retune_interrupts_the_current_read(
         queued.append(has_marker(item[0]))
         real_put_nowait(item)
 
+    pooled: list[bool] = []
+    pool = proc._buf_pool
+    real_pool_put = pool.put_nowait
+
+    def pool_put(item: Any) -> None:
+        pooled.append(has_marker(item))
+        real_pool_put(item)
+
     monkeypatch.setattr(rx, "recv_chunk", recv)
+    monkeypatch.setattr(pool, "put_nowait", pool_put)
     monkeypatch.setattr(proc._pre_trigger_buf, "write", write)
     monkeypatch.setattr(q, "put", put)
     monkeypatch.setattr(q, "put_nowait", put_nowait)
@@ -190,6 +199,7 @@ async def test_retune_interrupts_the_current_read(
     assert seen["stopped"] is True, "the retune turns stop True during the read"
     assert res.applied == "radio" and res.error is None
     assert ring_writes == [proc._chunk_samples // 3]
+    assert pooled.count(True) == 1, "the interrupted buffer goes back to the pool"
     await _wait_for_chunks(proc, 3)
     assert queued and not any(queued), "the interrupted chunk is not enqueued"
 

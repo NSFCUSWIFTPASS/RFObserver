@@ -29,9 +29,13 @@ logger = logging.getLogger(__name__)
 
 _LO_LOCK_MAX_WAIT_SEC = 1.0
 _DRAIN_MAX_SEC = 1.0
-# Per-call timeout while draining after stop_cont. The drain normally ends on
-# the end-of-burst packet and never waits this long.
+# Per-call timeout while draining after stop_cont, until a packet carries
+# end_of_burst, so a slow last packet is still drained.
 _DRAIN_RECV_TIMEOUT = 0.1
+# Per-call timeout once end_of_burst has been seen. On the B200mini UHD flags
+# end_of_burst on the last TWO packets (a full one, then a short one right
+# after it; measured 2026-12-16), so the drain reads on until a call returns 0.
+_DRAIN_AFTER_EOB_TIMEOUT = 0.002
 # Most samples one recv() call asks for while streaming, so a retune can
 # interrupt a chunk read within about this long.
 RECV_SLICE_SEC = 0.002
@@ -358,11 +362,14 @@ class Receiver:
             self._drain_buf = np.zeros(self.rx_streamer.get_max_num_samps(), dtype=np.int32)
         md = uhd.types.RXMetadata()
         deadline = time.monotonic() + _DRAIN_MAX_SEC
-        # UHD marks the last packet after stop_cont with end_of_burst; a call
-        # that times out with nothing (returns 0) also ends the drain.
-        while self.rx_streamer.recv(self._drain_buf, md, _DRAIN_RECV_TIMEOUT) > 0:
+        # Do not stop at the first end_of_burst: on the B200mini UHD flags it on
+        # the last two packets, and one left queued would be read as the next
+        # stream's first packet (a false overflow gap the size of the stall).
+        # After end_of_burst, read with a short timeout until the stream is quiet.
+        timeout = _DRAIN_RECV_TIMEOUT
+        while self.rx_streamer.recv(self._drain_buf, md, timeout) > 0:
             if md.end_of_burst:
-                break
+                timeout = _DRAIN_AFTER_EOB_TIMEOUT
             if time.monotonic() > deadline:
                 logger.warning("Stream drain did not finish within %.1fs", _DRAIN_MAX_SEC)
                 break

@@ -64,7 +64,8 @@ class _Streamer:
     def __init__(self, calls: list[str], queued: int = 0, eob: bool = False) -> None:
         self.calls = calls
         self.queued = queued
-        # Mark the last queued packet end_of_burst, as UHD does after stop_cont.
+        # Mark the last two queued packets end_of_burst, as UHD does after
+        # stop_cont on the B200mini (a full packet, then a short one).
         self.eob = eob
         self.recv_timeouts: list[float] = []
         self.reads = 0
@@ -82,8 +83,8 @@ class _Streamer:
         if self.queued:
             self.queued -= 1
             self.reads += 1
-            md.end_of_burst = self.eob and self.queued == 0
-            return 64
+            md.end_of_burst = self.eob and self.queued <= 1
+            return 32 if self.eob and self.queued == 0 else 64
         return 0
 
 
@@ -151,13 +152,19 @@ def test_usrp_stop_streaming_drains(fake_uhd: None) -> None:
     assert calls.index("stop") < len(calls)
 
 
-def test_usrp_drain_ends_on_end_of_burst(fake_uhd: None) -> None:
+def test_usrp_drain_reads_past_end_of_burst_until_quiet(fake_uhd: None) -> None:
     calls: list[str] = []
     rx, streamer = _usrp_receiver(calls, lock_on_poll=1, queued=2, eob=True)
     rx.start_streaming(915_000_000)
     rx.stop_streaming()
-    assert streamer.reads == 2
-    assert len(streamer.recv_timeouts) == 2, "no extra call waits for a timeout"
+    # Full packet (end_of_burst), short packet (end_of_burst), then 0.
+    assert streamer.reads == 2 and streamer.queued == 0, "nothing is left queued"
+    assert streamer.recv_timeouts == [
+        receiver_mod._DRAIN_RECV_TIMEOUT,
+        receiver_mod._DRAIN_AFTER_EOB_TIMEOUT,
+        receiver_mod._DRAIN_AFTER_EOB_TIMEOUT,
+    ]
+    assert receiver_mod._DRAIN_AFTER_EOB_TIMEOUT == 0.002
 
 
 def test_mock_and_rtl_tune_info_nullable() -> None:

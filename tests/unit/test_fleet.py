@@ -632,6 +632,33 @@ def test_self_cannot_be_removed_via_api(self_client: TestClient) -> None:
     assert self_client.delete("/fleet/api/sensors/zz").status_code == 404
 
 
+def test_sensors_page_has_no_remove_for_self(self_client: TestClient) -> None:
+    # Rows are built client-side from /fleet/api/sensors: the API marks the
+    # self row, and the page omits Remove (and says so) for that source.
+    self_client.post("/fleet/api/sensors", json={"address": "10.0.0.1"})
+    rows = {s["id"]: s for s in self_client.get("/fleet/api/sensors").json()["sensors"]}
+    assert (rows["jet1"]["source"], rows["a"]["source"]) == ("self", "manual")
+    page = self_client.get("/sensors").text
+    assert (
+        '(s.source === "self" ? "" : \'<button type="button" class="btn-preset fleet-remove">'
+        in page
+    )
+    assert page.count('fleet-remove">Remove</button>') == 1
+    assert "This master's own sensor" in page
+    assert 'body.detail || "Could not remove "' in page
+
+
+def test_set_self_logs_the_demoted_entry(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    reg = Registry(tmp_path / "fleet.json")
+    reg.set_self("old-host", "127.0.0.1", 8080)
+    with caplog.at_level("INFO", logger="rfobserver.fleet.registry"):
+        reg.set_self("new-host", "127.0.0.1", 8080)
+    assert any(
+        "old-host" in m and "127.0.0.1:8080" in m and "demoted to manual" in m
+        for m in caplog.messages
+    )
+
+
 def test_self_link_uses_browser_host(self_client: TestClient, fake: FakeSensors) -> None:
     self_client.post("/fleet/api/sensors", json={"address": "10.0.0.1"})
     for host in ("10.1.42.31", "10.1.42.31:80"):

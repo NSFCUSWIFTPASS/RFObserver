@@ -211,6 +211,13 @@ class Registry:
             for other in self._sensors.values():
                 if other.source == "self" and other.id != sensor_id:
                     other.source = "manual"
+                    logger.info(
+                        "Fleet: %s (at %s:%d) is no longer this master's own sensor;"
+                        " demoted to manual",
+                        other.id,
+                        other.address,
+                        other.port,
+                    )
             s = self._sensors.get(sensor_id)
             if s is None:
                 s = Sensor(sensor_id, address, port, slot=self._next_slot_locked())

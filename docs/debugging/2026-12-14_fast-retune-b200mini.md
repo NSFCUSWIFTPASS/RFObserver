@@ -117,3 +117,48 @@ Step 6, after a retune to 941 MHz:
   - check for a retune between the packets of a read, not between whole reads: up to 39 ms
     (bigger change; the partial read has to be handled).
 - The B205mini at HCRO and other sample rates (the read length scales with the chunk size).
+
+## CORRECTION 2026-12-16: the round trip after Task 9
+
+The "Open, not yet answered" overheads were cut (commits 18ec15f and 7953da4): a retune now
+interrupts the current read (UHD reads of at most 2 ms, `RECV_SLICE_SEC`), the drain ends once
+the stream is quiet after end-of-burst instead of on a 10 ms timeout, and `.env` is written
+after the reply. The earlier answer's "targets MISSED" is superseded.
+
+Same procedure as step 2, nano-super B200mini, 26 Msps, at 7953da4 (ms):
+
+```
+26MHz    out  n=20 status=[200] applied=['radio'] locked=['True'] rtt med/max=17.33/37.49 stall med/max=9.16/13.43 lock med/max=0.14/0.16
+26MHz    back n=20 status=[200] applied=['radio'] locked=['True'] rtt med/max=16.65/19.72 stall med/max=8.72/11.04 lock med/max=0.15/0.21
+1535MHz  out  n=20 status=[200] applied=['radio'] locked=['True'] rtt med/max=151.14/196.39 stall med/max=142.21/184.59 lock med/max=0.22/0.52
+1535MHz  back n=20 status=[200] applied=['radio'] locked=['True'] rtt med/max=145.91/197.71 stall med/max=137.04/188.06 lock med/max=0.23/1.09
+retunes_total 80, full_reconfigures_total 0
+receive_loss before the loop: ovf=2 lost=9848064; after: ovf=2 lost=9848064 (both at start-up)
+```
+
+Both plan targets are met (under 20 ms and under 200 ms medians).
+
+### Trap: UHD flags end-of-burst on the last two packets
+
+The first version of the faster drain (18ec15f) stopped at the first packet with
+`end_of_burst`. On hardware the receive-loss counter then grew on retunes with no "UHD
+overflow" logged (overflow_events 1 to 9, 22.7M samples, gaps about the size of the stall).
+A direct UHD probe (30 stop_cont cycles at 26 Msps) showed why: `end_of_burst` is set on a
+full 2040-sample packet AND on a short packet that follows it contiguously, `more_fragments`
+False on both:
+
+```
+(n, end_of_burst, more_fragments, tick)
+(2040, False, False, 32674363), (2040, True, False, 32676403), (740, True, False, 32678443)
+```
+
+Stopping at the first flag left the short packet queued in 17 of 30 cycles; the next stream
+read it first, so its old tick set `_next_tick` and the first new packet counted as a gap.
+Do not end the drain on `end_of_burst`; after it, keep reading with a 2 ms timeout until a
+read returns nothing (0 of 30 cycles left anything; drain about 2.3 ms).
+
+### Still open
+
+- The B205mini at HCRO and other sample rates were not measured.
+- CPU cost of about 500 `recv` calls a second at 26 Msps (up from about 25): no overflow and no
+  recv stall from it in this run, but not profiled.

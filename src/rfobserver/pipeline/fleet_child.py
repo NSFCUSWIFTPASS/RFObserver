@@ -24,7 +24,7 @@ import signal
 import sys
 import time
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -41,6 +41,7 @@ _BACKOFF_MAX_SEC = 60.0
 _QUICK_EXIT_SEC = 30.0  # an exit within this of starting doubles the backoff
 _RESET_AFTER_SEC = 300.0  # up this long resets the backoff
 _OUTPUT_DRAIN_SEC = 2.0  # how long to wait for the last output after an exit
+_LINE_LIMIT_BYTES = 1 << 20  # longest output line kept whole; longer ones are dropped
 
 _PR_SET_PDEATHSIG = 1
 
@@ -69,7 +70,8 @@ def fleet_argv(settings: AppSettings, web_port: int) -> list[str]:
     The master's own sensor is passed as ``--self ADDR:PORT --self-id HOSTNAME``.
     ``ADDR`` is ``WEB_HOST``, or ``127.0.0.1`` when that is a wildcard; an
     IPv6 address is bracketed. A headless sensor (``web_port`` 0) has no page,
-    so the pair is left out.
+    so the pair is left out. ``--no-access-log`` keeps one line per HTTP
+    request out of the sensor's log.
     """
     argv = [
         sys.executable,
@@ -82,6 +84,7 @@ def fleet_argv(settings: AppSettings, web_port: int) -> list[str]:
         str(settings.FLEET_PORT),
         "--state-dir",
         settings.FLEET_STATE_DIR,
+        "--no-access-log",
     ]
     if web_port != 0:
         addr = settings.WEB_HOST
@@ -95,18 +98,35 @@ def fleet_argv(settings: AppSettings, web_port: int) -> list[str]:
     return argv
 
 
-def _set_pdeathsig() -> None:
-    """In the child, before exec: get SIGTERM when the parent dies (Linux).
+def _resolve_prctl() -> Callable[..., int] | None:
+    """``libc.prctl``, bound once in the parent, or None where it is not available.
 
-    Does nothing where libc (and so ``prctl``) is not available.
+    Resolved here and not in the child: importing ctypes and loading libc
+    between fork and exec could deadlock on the import or loader locks.
     """
     try:
         import ctypes
 
-        libc = ctypes.CDLL("libc.so.6", use_errno=True)
-        libc.prctl(_PR_SET_PDEATHSIG, signal.SIGTERM)
-    except (OSError, AttributeError):
-        return
+        prctl = ctypes.CDLL("libc.so.6", use_errno=True).prctl
+        prctl.argtypes = [ctypes.c_int, ctypes.c_ulong]
+        prctl.restype = ctypes.c_int
+    except (ImportError, OSError, AttributeError):
+        return None
+    return cast("Callable[..., int]", prctl)
+
+
+_PRCTL = _resolve_prctl()
+_SIGTERM = int(signal.SIGTERM)
+
+
+def _set_pdeathsig() -> None:
+    """In the child, before exec: get SIGTERM when the parent dies (Linux).
+
+    Only calls the ``prctl`` bound in the parent; it is never passed as
+    ``preexec_fn`` when that is not available.
+    """
+    if _PRCTL is not None:
+        _PRCTL(_PR_SET_PDEATHSIG, _SIGTERM)
 
 
 def _now_iso() -> str:
@@ -118,7 +138,11 @@ class FleetChild:
 
     ``clock`` and ``sleep`` drive the restart backoff and are injectable so
     tests need not wait. ``run()`` never raises because the child failed: a
-    failed spawn counts as an exit and is retried like one.
+    failed spawn, or any other error while starting or watching the child,
+    counts as an exit and is retried like one.
+
+    An instance is single-use: once ``stop()`` has been called (or ``run()``
+    cancelled) it never starts the child again. Build a new one per start.
     """
 
     def __init__(
@@ -175,7 +199,12 @@ class FleetChild:
         """Keep the child running until ``stop()`` is called or this is cancelled."""
         try:
             while not self._stopping:
-                code, up_sec = await self._run_once()
+                try:
+                    code, up_sec = await self._run_once()
+                except Exception as exc:  # never raise into the sensor's run()
+                    logger.exception("fleet supervisor error")
+                    self._last_line = f"supervisor error: {exc}"
+                    code, up_sec = None, 0.0
                 if self._stopping:
                     break
                 await self._backoff_then_restart(code, up_sec)
@@ -199,9 +228,10 @@ class FleetChild:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True,
-                preexec_fn=_set_pdeathsig,
+                preexec_fn=_set_pdeathsig if _PRCTL is not None else None,
+                limit=_LINE_LIMIT_BYTES,
             )
-        except (OSError, ValueError) as exc:
+        except Exception as exc:  # OSError, or SubprocessError from preexec_fn
             logger.warning("fleet child failed to start: %s", exc)
             self._last_line = f"failed to start: {exc}"
             return None, self._clock() - started
@@ -220,8 +250,12 @@ class FleetChild:
         finally:
             if not reader.done():
                 reader.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await reader
+            try:
+                await reader
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:  # retrieve it; the next start gets a new reader
+                logger.warning("fleet child output reader failed: %r", exc)
         return code, self._clock() - started
 
     async def _pump(self, proc: asyncio.subprocess.Process) -> None:
@@ -230,7 +264,13 @@ class FleetChild:
         if stream is None:
             return
         while True:
-            raw = await stream.readline()
+            try:
+                raw = await stream.readline()
+            except ValueError:
+                # A line over the limit: asyncio has dropped what it buffered
+                # of it, so log that and keep draining the pipe.
+                child_logger.warning("(output line over %d bytes truncated)", _LINE_LIMIT_BYTES)
+                continue
             if not raw:
                 return
             line = raw.decode("utf-8", errors="replace").rstrip()

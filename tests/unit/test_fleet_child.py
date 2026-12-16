@@ -270,7 +270,7 @@ def test_fleet_argv():
     # Wildcard host: the self address is loopback.
     s = _settings(WEB_HOST="0.0.0.0", FLEET_MDNS=True)
     assert fleet_argv(s, 8080) == head + [
-        "--host", "0.0.0.0", "--port", "80", "--state-dir", "fleet",
+        "--host", "0.0.0.0", "--port", "80", "--state-dir", "fleet", "--no-access-log",
         "--self", "127.0.0.1:8080", "--self-id", "nano",
     ]  # fmt: skip
     assert fleet_argv(_settings(WEB_HOST="::"), 8080)[-3] == "127.0.0.1:8080"
@@ -289,7 +289,8 @@ def test_fleet_argv():
     headless = fleet_argv(_settings(FLEET_MDNS=False), 0)
     assert "--self" not in headless and "--self-id" not in headless
     assert headless == head + [
-        "--host", "0.0.0.0", "--port", "80", "--state-dir", "fleet", "--no-mdns",
+        "--host", "0.0.0.0", "--port", "80", "--state-dir", "fleet", "--no-access-log",
+        "--no-mdns",
     ]  # fmt: skip
 
 
@@ -316,3 +317,82 @@ async def test_stop_during_spawn_still_stops_the_child(monkeypatch):
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+
+
+def test_fleet_cli_no_access_log(monkeypatch, tmp_path):
+    import uvicorn
+
+    from rfobserver import cli
+
+    calls: list[dict] = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: calls.append(kw))
+    for extra, want in (([], True), (["--no-access-log"], False)):
+        argv = ["rfobserver", "fleet", "--state-dir", str(tmp_path), "--no-mdns", *extra]
+        monkeypatch.setattr(sys, "argv", argv)
+        cli.main()
+        assert calls[-1]["access_log"] is want
+
+
+async def test_long_output_line_keeps_the_child_drained(caplog):
+    # One 100,000-byte line (over asyncio's 64 KiB default), one over the
+    # supervisor's own limit, then many short lines: all must be drained.
+    caplog.set_level(logging.INFO, logger=_LOGGER)
+    code = (
+        "import sys, time\n"
+        "w = sys.stdout.write\n"
+        "w('a' * 100_000 + '\\n')\n"
+        "w('b' * (2 << 20) + '\\n')\n"
+        "for i in range(3000): w('line %d\\n' % i)\n"
+        "w('after\\n'); sys.stdout.flush()\n"
+        "time.sleep(30)\n"
+    )
+    child = FleetChild(_py(code))
+    async with _running(child):
+        await _until(lambda: _logged(caplog, "after"))
+        assert _logged(caplog, "a" * 100_000)
+        assert _logged(caplog, "truncated")
+        assert child.status()["state"] == "running"
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="preexec_fn needs prctl")
+async def test_preexec_failure_backs_off_and_never_raises(monkeypatch):
+    from rfobserver.pipeline import fleet_child as fc
+
+    def boom() -> None:
+        raise RuntimeError("preexec boom")
+
+    monkeypatch.setattr(fc, "_set_pdeathsig", boom)
+    sleep = _FakeSleep(block_after=2)
+    child = FleetChild(_py("pass"), sleep=sleep)
+    async with _running(child) as task:
+        await asyncio.wait_for(sleep.reached.wait(), 10)
+        assert not task.done()
+        st = child.status()
+        assert st["state"] == "restarting"
+        assert "preexec" in st["detail"]
+        assert st["restarts_total"] == 2
+
+
+async def test_unexpected_supervisor_error_backs_off(monkeypatch):
+    sleep = _FakeSleep(block_after=2)
+    child = FleetChild(_py("pass"), sleep=sleep)
+
+    async def broken() -> tuple[int | None, float]:
+        raise RuntimeError("watch broke")
+
+    monkeypatch.setattr(child, "_run_once", broken)
+    async with _running(child) as task:
+        await asyncio.wait_for(sleep.reached.wait(), 10)
+        assert not task.done()
+        st = child.status()
+        assert st["state"] == "restarting"
+        assert "watch broke" in st["detail"]
+        assert sleep.sleeps == [2, 4]
+
+
+async def test_run_after_stop_does_not_start():
+    child = FleetChild(_py("import time; time.sleep(30)"))
+    await child.stop()
+    await asyncio.wait_for(child.run(), 5)
+    assert child.status()["state"] == "stopped"
+    assert child.status()["pid"] is None

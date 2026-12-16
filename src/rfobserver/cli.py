@@ -88,6 +88,11 @@ def main() -> None:
         "--no-mdns", action="store_true", help="Do not look for sensors on the local network"
     )
     fleet_p.add_argument(
+        "--no-access-log",
+        action="store_true",
+        help="Do not log each HTTP request (the sensor runs the fleet this way)",
+    )
+    fleet_p.add_argument(
         "--self",
         dest="self_addr",
         metavar="ADDR:PORT",
@@ -231,7 +236,7 @@ def _run_fleet(args: argparse.Namespace) -> None:
     app = create_fleet_app(
         Path(args.state_dir).resolve(), mdns=not args.no_mdns, self_sensor=args.self_sensor
     )
-    uvicorn.run(app, host=args.host, port=args.port)
+    uvicorn.run(app, host=args.host, port=args.port, access_log=not args.no_access_log)
 
 
 if __name__ == "__main__":

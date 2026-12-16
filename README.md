@@ -73,6 +73,17 @@ was. Fleet settings take effect at the next start: Restart Now works when
 RFObserver runs under systemd (`deploy/rfobserver.service`); otherwise restart
 it by hand. `/api/health` reports the fleet under `fleet`.
 
+Before turning on a master:
+
+- Turning the fleet off later leaves the sensor page on 8080. Set
+  `RFOBS_WEB_PORT=80` in `.env` to move it back.
+- Other fleets that list the master as a manual entry on port 80 must be
+  changed to port 8080, or they will show the master's fleet page instead.
+- The first start with the fleet on moves the sensor page and rewrites `.env`
+  with the settings it holds; comments in `.env` are not kept.
+- The fleet shares the service's memory limit (`MemoryMax` in
+  `deploy/rfobserver.service`) with the sensor.
+
 To run a fleet page on its own, without a sensor, use `rfobserver fleet`.
 
 ## Documentation

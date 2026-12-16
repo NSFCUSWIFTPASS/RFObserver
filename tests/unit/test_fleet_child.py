@@ -1,5 +1,13 @@
+import asyncio
+import contextlib
+import logging
+import os
+import sys
+
+import pytest
+
 from rfobserver.config import AppSettings
-from rfobserver.pipeline.fleet_child import fleet_ports
+from rfobserver.pipeline.fleet_child import FleetChild, fleet_argv, fleet_ports
 
 
 def test_fleet_settings_default_off():
@@ -28,3 +36,283 @@ def test_fleet_on_8080_with_sensor_on_8080_is_refused():
 
 def test_headless_sensor_keeps_port_zero():
     assert fleet_ports(0, 80) == (0, None)
+
+
+# --- the child supervisor -------------------------------------------------
+
+_LOGGER = "rfobserver.fleet_child"
+
+
+def _py(code: str) -> list[str]:
+    return [sys.executable, "-c", code]
+
+
+class _FakeSleep:
+    """Records backoff sleeps; returns at once until ``block_after`` sleeps,
+    then blocks forever (the test stops the supervisor there)."""
+
+    def __init__(self, block_after: int) -> None:
+        self.sleeps: list[float] = []
+        self.block_after = block_after
+        self.reached = asyncio.Event()
+
+    async def __call__(self, delay: float) -> None:
+        self.sleeps.append(delay)
+        if len(self.sleeps) >= self.block_after:
+            self.reached.set()
+            await asyncio.Event().wait()
+
+
+@contextlib.asynccontextmanager
+async def _running(child: FleetChild):
+    task = asyncio.create_task(child.run())
+    try:
+        yield task
+    finally:
+        await child.stop(timeout_sec=0.5)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+async def _until(cond, timeout: float = 10.0) -> None:
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    while not cond():
+        if loop.time() > end:
+            raise AssertionError("timed out waiting for the condition")
+        await asyncio.sleep(0.02)
+
+
+def _logged(caplog, text: str) -> bool:
+    return any(r.name == _LOGGER and text in r.getMessage() for r in caplog.records)
+
+
+async def test_child_output_is_logged(caplog):
+    caplog.set_level(logging.INFO, logger=_LOGGER)
+    child = FleetChild(_py("import time; print('hello', flush=True); time.sleep(30)"))
+    async with _running(child):
+        await _until(lambda: _logged(caplog, "hello"))
+        st = child.status()
+        assert st["state"] == "running"
+        assert isinstance(st["pid"], int)
+        assert st["since_utc"]
+
+
+async def test_exit_restarts_with_backoff():
+    sleep = _FakeSleep(block_after=3)
+    child = FleetChild(_py("import sys; sys.exit(3)"), sleep=sleep)
+    async with _running(child):
+        await asyncio.wait_for(sleep.reached.wait(), 10)
+        assert sleep.sleeps == [2, 4, 8]
+        st = child.status()
+        assert st["restarts_total"] == 3
+        assert st["last_exit_code"] == 3
+        assert st["state"] == "restarting"
+        assert st["pid"] is None
+
+
+async def test_backoff_caps_at_60_and_resets_after_5_min_up():
+    # The supervisor reads the clock once when a child starts and once when
+    # it exits. Run 8 (index 7) stays up 301 s on this clock; every other
+    # run exits at once.
+    uptimes = [0.0] * 7 + [301.0] + [0.0] * 4
+    reads: list[int] = []
+
+    def clock() -> float:
+        i = len(reads)
+        reads.append(i)
+        run = i // 2
+        return run * 10_000.0 + (uptimes[run] if i % 2 else 0.0)
+
+    sleep = _FakeSleep(block_after=9)
+    child = FleetChild(_py("import sys; sys.exit(1)"), clock=clock, sleep=sleep)
+    async with _running(child):
+        await asyncio.wait_for(sleep.reached.wait(), 20)
+    # The long run waits the reset 2 s and, being no quick exit, keeps it at
+    # 2: the next quick exit also waits 2, as a fresh child's first one does.
+    assert sleep.sleeps == [2, 4, 8, 16, 32, 60, 60, 2, 2]
+
+
+async def test_backoff_holds_between_30_s_and_5_min_up():
+    uptimes = [0.0, 0.0, 100.0, 0.0, 0.0]
+    reads: list[int] = []
+
+    def clock() -> float:
+        i = len(reads)
+        reads.append(i)
+        run = i // 2
+        return run * 10_000.0 + (uptimes[run] if i % 2 else 0.0)
+
+    sleep = _FakeSleep(block_after=4)
+    child = FleetChild(_py("import sys; sys.exit(1)"), clock=clock, sleep=sleep)
+    async with _running(child):
+        await asyncio.wait_for(sleep.reached.wait(), 10)
+    # 2, 4, then the 100 s run waits 8 and neither doubles nor resets it, so
+    # the next quick exit waits 8 again.
+    assert sleep.sleeps == [2, 4, 8, 8]
+
+
+async def test_failed_start_reports_last_line():
+    sleep = _FakeSleep(block_after=1)
+    child = FleetChild(
+        _py("import sys; print('starting'); print('address already in use'); print(); sys.exit(1)"),
+        sleep=sleep,
+    )
+    async with _running(child):
+        await asyncio.wait_for(sleep.reached.wait(), 10)
+        st = child.status()
+        assert st["state"] == "restarting"
+        assert st["detail"] == "address already in use"
+        assert st["last_exit_code"] == 1
+
+
+async def test_spawn_error_never_raises():
+    sleep = _FakeSleep(block_after=2)
+    child = FleetChild(["/nonexistent/rfobserver-fleet-binary"], sleep=sleep)
+    async with _running(child) as task:
+        await asyncio.wait_for(sleep.reached.wait(), 10)
+        assert not task.done()
+        st = child.status()
+        assert st["state"] == "restarting"
+        assert st["detail"]
+
+
+async def test_stop_terminates_then_kills(caplog):
+    caplog.set_level(logging.INFO, logger=_LOGGER)
+    child = FleetChild(
+        _py(
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "print('ready', flush=True); time.sleep(60)"
+        )
+    )
+    task = asyncio.create_task(child.run())
+    try:
+        await _until(lambda: _logged(caplog, "ready"))
+        pid = child.status()["pid"]
+        assert isinstance(pid, int)
+        await asyncio.wait_for(child.stop(timeout_sec=0.5), 5)
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+        assert child.status()["state"] == "stopped"
+        assert child.status()["pid"] is None
+        await asyncio.wait_for(task, 5)  # run() returns once stopped
+    finally:
+        await child.stop(timeout_sec=0.5)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+async def test_cancelled_run_stops_the_child(caplog):
+    caplog.set_level(logging.INFO, logger=_LOGGER)
+    child = FleetChild(_py("import time; print('up', flush=True); time.sleep(60)"))
+    task = asyncio.create_task(child.run())
+    try:
+        await _until(lambda: _logged(caplog, "up"))
+        pid = child.status()["pid"]
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait_for(task, 10)
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+        assert child.status()["state"] == "stopped"
+    finally:
+        await child.stop(timeout_sec=0.5)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG is Linux")
+async def test_child_gets_pdeathsig(caplog):
+    caplog.set_level(logging.INFO, logger=_LOGGER)
+    code = (
+        "import ctypes, time\n"
+        "libc = ctypes.CDLL('libc.so.6', use_errno=True)\n"
+        "v = ctypes.c_int(0)\n"
+        "libc.prctl(2, ctypes.byref(v))\n"
+        "print('pdeathsig', v.value, flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    child = FleetChild(_py(code))
+    async with _running(child):
+        await _until(lambda: _logged(caplog, "pdeathsig"))
+    assert _logged(caplog, "pdeathsig 15")
+
+
+def test_refused_shape():
+    st = FleetChild.refused("ports clash")
+    assert set(st) == {
+        "state",
+        "pid",
+        "restarts_total",
+        "last_exit_code",
+        "since_utc",
+        "detail",
+    }
+    assert st["state"] == "refused" and st["detail"] == "ports clash"
+    assert st["pid"] is None
+
+
+def test_status_before_run_is_stopped():
+    st = FleetChild(_py("pass")).status()
+    assert set(st) == set(FleetChild.refused("x"))
+    assert st["state"] == "stopped" and st["pid"] is None and st["restarts_total"] == 0
+
+
+def _settings(**kw):
+    base = {"HOSTNAME": "nano", "FLEET_PORT": 80, "FLEET_STATE_DIR": "fleet"}
+    base.update(kw)
+    return AppSettings(_env_file=None, **base)
+
+
+def test_fleet_argv():
+    head = [sys.executable, "-m", "rfobserver", "fleet"]
+
+    # Wildcard host: the self address is loopback.
+    s = _settings(WEB_HOST="0.0.0.0", FLEET_MDNS=True)
+    assert fleet_argv(s, 8080) == head + [
+        "--host", "0.0.0.0", "--port", "80", "--state-dir", "fleet",
+        "--self", "127.0.0.1:8080", "--self-id", "nano",
+    ]  # fmt: skip
+    assert fleet_argv(_settings(WEB_HOST="::"), 8080)[-3] == "127.0.0.1:8080"
+
+    # Specific host: used as is; IPv6 is bracketed for the address parser.
+    assert "192.168.1.5:9000" in fleet_argv(_settings(WEB_HOST="192.168.1.5"), 9000)
+    v6 = fleet_argv(_settings(WEB_HOST="fe80::1"), 9000)
+    assert v6[v6.index("--self") + 1] == "[fe80::1]:9000"
+    assert v6[v6.index("--host") + 1] == "fe80::1"
+
+    # No mDNS.
+    assert "--no-mdns" in fleet_argv(_settings(FLEET_MDNS=False), 8080)
+    assert "--no-mdns" not in fleet_argv(_settings(FLEET_MDNS=True), 8080)
+
+    # Headless sensor: no --self pair.
+    headless = fleet_argv(_settings(FLEET_MDNS=False), 0)
+    assert "--self" not in headless and "--self-id" not in headless
+    assert headless == head + [
+        "--host", "0.0.0.0", "--port", "80", "--state-dir", "fleet", "--no-mdns",
+    ]  # fmt: skip
+
+
+async def test_stop_during_spawn_still_stops_the_child(monkeypatch):
+    child = FleetChild(_py("import time; time.sleep(60)"))
+    real_exec = asyncio.create_subprocess_exec
+    spawned: list[int] = []
+
+    async def exec_then_stop(*args, **kwargs):
+        proc = await real_exec(*args, **kwargs)
+        spawned.append(proc.pid)
+        child._stopping = True  # stop() arrived before run() saw the process
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", exec_then_stop)
+    task = asyncio.create_task(child.run())
+    try:
+        await asyncio.wait_for(task, 10)
+        with pytest.raises(ProcessLookupError):
+            os.kill(spawned[0], 0)
+        assert child.status()["state"] == "stopped"
+    finally:
+        await child.stop(timeout_sec=0.5)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task

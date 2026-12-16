@@ -48,4 +48,6 @@ def render_sdr_temperature(reading: SdrTemperature | None) -> bytes:
             Gauge(
                 f"rfobs_sdr_temperature_{name}", help_text, ["sdr_serial"], registry=registry
             ).labels(sdr_serial=reading.sdr_serial).set(value)
-    return generate_latest(registry)
+    # Typed so mypy passes where prometheus_client is not installed (CI lint).
+    body: bytes = generate_latest(registry)
+    return body

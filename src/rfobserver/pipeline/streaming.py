@@ -30,7 +30,7 @@ import queue
 import shutil
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
@@ -39,6 +39,7 @@ import numpy as np
 
 from rfobserver.capture.buffer import CircularBuffer, GridPreBuffer, trim_grid_rows
 from rfobserver.capture.clock import CaptureClock
+from rfobserver.capture.tuning import RetuneResult, TuneInfo
 from rfobserver.pipeline.high_sensitivity import HighSensitivity, HSError
 from rfobserver.processing import psd_cuda
 from rfobserver.processing.burst import BurstDetectionConfig
@@ -571,6 +572,20 @@ class _OrderedDbWriter:
         return discarded
 
 
+def _settings_only(freq_hz: int) -> RetuneResult:
+    """A retune with no running receiver loop: only the settings change."""
+    return RetuneResult(
+        applied="settings",
+        requested_hz=int(freq_hz),
+        center_freq_hz=None,
+        lo_locked=None,
+        lo_lock_ms=None,
+        stall_ms=None,
+        valid_from_utc=None,
+        stream_position=None,
+    )
+
+
 def _signal_stop(q: queue.Queue[Any]) -> None:
     """Enqueue the ``_STOP`` sentinel without ever blocking.
 
@@ -907,6 +922,13 @@ class StreamingProcessor:
         # Display calibration snapshotted when recording begins, baked into the
         # .npz so the capture viewer can show the same dBm/Hz the live view did.
         self._recording_cal_offset: float | None = None
+        # The frequency the receiver is streaming at (set by the receiver
+        # thread whenever it starts streaming), and the one a recording began
+        # at: its metadata, DB row and grid label come from the data, not from
+        # settings when it finishes.
+        _freqs = self._build_frequency_list()
+        self._tuned_hz: int = int(_freqs[0] if _freqs else settings.FREQUENCY_START)
+        self._recording_center_hz: int = self._tuned_hz
         # New raw-grid streaming state. Disk mode hands rows to the writer
         # thread via the tagged queue (bounded RAM); RAM mode still uses
         # _recording_grids but is bounded by the RAM-derived _effective_max_sec
@@ -973,6 +995,18 @@ class StreamingProcessor:
         # Reconfiguration generation counter — each thread tracks its own
         # last-seen generation and reconfigures when it changes.
         self._config_generation = 0
+        # Fast retune (retune()): a frequency-only change retunes the running
+        # stream without re-opening the SDR. The receiver thread takes the
+        # latest target when _tune_generation changes and resolves every
+        # waiter it took with one RetuneResult. Guarded by _tune_lock.
+        self._tune_lock = threading.Lock()
+        self._tune_generation = 0
+        self._tune_target: int | None = None
+        self._tune_waiters: list[Future[RetuneResult]] = []
+        self._retunes_total = 0
+        self._full_reconfigures_total = 0
+        self._last_retune: RetuneResult | None = None
+        self._last_retune_utc: str | None = None
 
         # Lossless replay with isolation: the burst thread publishes the stream
         # position just past the last grid it has finished (stamped with its
@@ -1310,15 +1344,23 @@ class StreamingProcessor:
             self._burst_done_end = end
             self._burst_done_cv.notify_all()
 
-    def _wait_for_burst_lead(self, n: int, my_gen: int) -> None:
+    def _wait_for_burst_lead(self, n: int, my_gen: int, my_tune_gen: int | None = None) -> None:
         """Receiver thread, lossless only: before writing ``n`` more samples,
         wait (50 ms steps) until the burst thread is within the lead limit.
-        Stops waiting on shutdown, a reconfigure, or a dead burst thread."""
+        Stops waiting on shutdown, a reconfigure, a retune (``_tune_generation``
+        differs from ``my_tune_gen``, by default its value on entry), or a dead
+        burst thread."""
         if self._lead_limit is None:
             return
+        if my_tune_gen is None:
+            my_tune_gen = self._tune_generation
         ring = self._pre_trigger_buf
         with self._burst_done_cv:
-            while self._running and self._config_generation == my_gen:
+            while (
+                self._running
+                and self._config_generation == my_gen
+                and self._tune_generation == my_tune_gen
+            ):
                 limit = self._lead_limit
                 if limit is None:
                     return
@@ -1756,6 +1798,140 @@ class StreamingProcessor:
         logger.info("Reconfiguration requested (gen=%d)", self._config_generation)
         self.high_sensitivity.end_now("retune")
 
+    async def retune(self, freq_hz: int, timeout_sec: float = 5.0) -> RetuneResult:
+        """Retune the running stream to ``freq_hz`` without re-opening the SDR.
+
+        The receiver thread stops the stream, tunes, waits for LO lock and
+        restarts; this returns at LO lock. A retune posted while another is
+        pending replaces its target, and both callers get the final result. A
+        full reconfigure that lands meanwhile wins (``applied="reconfigure"``).
+        Without a running receiver thread nothing is tuned and the result is
+        ``applied="settings"``. Raises ``TimeoutError`` after ``timeout_sec``.
+        """
+        freq_hz = int(freq_hz)
+        recv = self._recv_thread
+        if not self._running or recv is None or not recv.is_alive():
+            return _settings_only(freq_hz)
+        self.high_sensitivity.end_now("retune")
+        fut: Future[RetuneResult] = Future()
+        with self._tune_lock:
+            self._tune_target = freq_hz
+            self._tune_waiters.append(fut)
+            self._tune_generation += 1
+            gen = self._tune_generation
+        logger.info("Retune to %d Hz requested (tune gen=%d)", freq_hz, gen)
+        if not recv.is_alive():
+            # The loop exited after the check above; its exit may have drained
+            # the waiters before this one was added.
+            with self._tune_lock, contextlib.suppress(ValueError):
+                self._tune_waiters.remove(fut)
+            return fut.result() if fut.done() else _settings_only(freq_hz)
+        try:
+            return await asyncio.wait_for(asyncio.wrap_future(fut), timeout_sec)
+        except asyncio.TimeoutError:
+            with self._tune_lock, contextlib.suppress(ValueError):
+                self._tune_waiters.remove(fut)
+            raise TimeoutError(
+                f"retune to {freq_hz} Hz did not complete in {timeout_sec}s"
+            ) from None
+
+    def tuning_status(self) -> dict[str, Any]:
+        """What the radio is tuned to, and the retune counters (for /health)."""
+        last = self._last_retune
+        return {
+            "center_freq_hz": self._tuned_hz,
+            "last_retune_utc": self._last_retune_utc,
+            "last_retune": last.to_dict() if last is not None else None,
+            "retunes_total": self._retunes_total,
+            "full_reconfigures_total": self._full_reconfigures_total,
+        }
+
+    def _resolve_tune_waiters(self, waiters: list[Future[RetuneResult]], res: RetuneResult) -> int:
+        """Receiver thread: complete the retunes it took with one result.
+        Returns how many waiters took it (a waiter that timed out is
+        cancelled and does not)."""
+        if res.applied != "settings":
+            self._last_retune = res
+            self._last_retune_utc = datetime.now(timezone.utc).isoformat()
+        delivered = 0
+        for fut in waiters:
+            with contextlib.suppress(InvalidStateError):
+                fut.set_result(res)
+                delivered += 1
+        return delivered
+
+    def _revert_failed_tune(self, target: int, radio_hz: int | None) -> bool:
+        """Receiver thread: after a failed tune, point the settings back at the
+        frequency the radio is at, unless they no longer name ``target`` (a
+        later request changed them). Returns True when they were changed."""
+        s = self._settings
+        if radio_hz is None or int(s.FREQUENCY_START) != int(target):
+            return False
+        object.__setattr__(s, "FREQUENCY_START", int(radio_hz))
+        object.__setattr__(s, "FREQUENCY_END", int(radio_hz))
+        return True
+
+    def _finish_failed_tune(
+        self,
+        waiters: list[Future[RetuneResult]],
+        res: RetuneResult,
+        target: int,
+        radio_hz: int | None,
+    ) -> None:
+        """Receiver thread: revert the settings, then answer the waiters. The
+        revert comes first so any route that persists afterwards (its 502, or
+        its 504 after a late timeout) writes the reverted values. When no
+        waiter took the result, no route will persist the revert, so .env is
+        written here (never under replay: settings hold the capture's tuning)."""
+        reverted = self._revert_failed_tune(target, radio_hz)
+        delivered = self._resolve_tune_waiters(waiters, res)
+        if reverted and delivered == 0 and not self._replay_mode:
+            self._persist_reverted_settings()
+
+    def _persist_reverted_settings(self) -> None:
+        """Receiver thread: write .env with the route's helper (imported here:
+        the web layer imports the pipeline)."""
+        try:
+            from rfobserver.web.routes.config import _persist_settings
+
+            _persist_settings(self._settings)
+        except Exception:
+            logger.exception("Persisting the reverted frequency failed")
+
+    def _tune_valid_from_utc(self, tune: TuneInfo | None) -> str | None:
+        """Receiver thread: the LO-lock time as ISO-8601 UTC, on the capture
+        clock (the device time at lock through the same offset estimate the
+        chunk capture times use; the host time at lock without a device clock)."""
+        if tune is None:
+            return None
+        t = self._capture_clock.chunk_start(
+            tune.locked_device_time, 0, float(self._settings.BANDWIDTH), tune.locked_host_time
+        )
+        return datetime.fromtimestamp(t, tz=timezone.utc).isoformat()
+
+    def _tune_result(
+        self,
+        applied: str,
+        requested_hz: int,
+        stall_ms: float | None,
+        stream_position: int | None,
+        valid_from_utc: str | None,
+        error: str | None = None,
+    ) -> RetuneResult:
+        """Receiver thread: a RetuneResult from the receiver's last tune."""
+        tune: TuneInfo | None = getattr(self._receiver, "last_tune", None)
+        return RetuneResult(
+            applied=applied,
+            requested_hz=int(requested_hz),
+            center_freq_hz=tune.center_freq_hz if tune is not None else None,
+            lo_locked=tune.lo_locked if tune is not None else None,
+            lo_lock_ms=tune.lo_lock_ms if tune is not None else None,
+            stall_ms=stall_ms,
+            valid_from_utc=valid_from_utc,
+            stream_position=stream_position,
+            error=error,
+        )
+
     def set_replay_recording(self, on: bool) -> None:
         """Opt in/out of recording during replay (manual record only)."""
         self._replay_record = bool(on)
@@ -2003,7 +2179,32 @@ class StreamingProcessor:
         s = self._settings
         recv_count = 0
         my_gen = self._config_generation
+        my_tune_gen = self._tune_generation
         current_streaming_freq: int | None = None
+        # The frequency a retune moved the stream to. It stands in for the
+        # settings' frequency list (which retune() does not re-read) until the
+        # next full reconfigure, which tunes from settings again.
+        retuned_freq: int | None = None
+        # Where and since when the current tuning is valid: the ring position
+        # and the LO-lock time (UTC) of the last start.
+        tune_pos: int | None = None
+        tune_valid_from: str | None = None
+        # Retunes a full reconfigure took over; completed at its first LO lock.
+        reconf_waiters: list[Future[RetuneResult]] | None = None
+        reconf_target = 0
+
+        def _stop_read() -> bool:
+            """True when a stop, reconfigure or retune should end the read."""
+            return (
+                not self._running
+                or self._config_generation != my_gen
+                or self._tune_generation != my_tune_gen
+            )
+
+        def _note_start() -> None:
+            nonlocal tune_pos, tune_valid_from
+            tune_pos = self._pre_trigger_buf.total_written
+            tune_valid_from = self._tune_valid_from_utc(getattr(self._receiver, "last_tune", None))
 
         def _ensure_streaming(target_freq: int) -> None:
             nonlocal current_streaming_freq
@@ -2013,12 +2214,153 @@ class StreamingProcessor:
                 self._receiver.stop_streaming()
             self._receiver.start_streaming(target_freq)
             current_streaming_freq = target_freq
+            self._tuned_hz = int(target_freq)
+            _note_start()
 
         def _ensure_stopped() -> None:
             nonlocal current_streaming_freq
             if current_streaming_freq is not None:
                 self._receiver.stop_streaming()
                 current_streaming_freq = None
+
+        def _take_tune() -> tuple[int, list[Future[RetuneResult]]]:
+            """The latest retune target and every waiter posted so far."""
+            nonlocal my_tune_gen
+            with self._tune_lock:
+                my_tune_gen = self._tune_generation
+                waiters = self._tune_waiters
+                self._tune_waiters = []
+                target = self._tune_target
+            return (int(target) if target is not None else self._tuned_hz), waiters
+
+        def _do_retune() -> None:
+            """Retune the running stream: stop (drains), tune, LO lock, start.
+            Never re-opens the device or rebuilds the ring and buffers.
+
+            The waiters taken here are always answered: anything raising
+            before they are (a wedged stop, say) answers them with an error
+            result and re-raises, so their routes revert and answer 502
+            instead of timing out into a 504 that keeps the target."""
+            t0 = time.monotonic()
+            target, waiters = _take_tune()
+            previous = current_streaming_freq
+            # What _retune_to has done so far, for the handler below.
+            state: dict[str, Any] = {"answered": False, "radio_hz": previous}
+            try:
+                _retune_to(target, waiters, t0, state)
+            except BaseException as exc:
+                if not state["answered"]:
+                    logger.exception("Retune to %d Hz failed before the tune", target)
+                    self._finish_failed_tune(
+                        waiters,
+                        RetuneResult(
+                            applied="settings",
+                            requested_hz=target,
+                            center_freq_hz=None,
+                            lo_locked=None,
+                            lo_lock_ms=None,
+                            stall_ms=None,
+                            valid_from_utc=None,
+                            stream_position=None,
+                            error=str(exc) or type(exc).__name__,
+                        ),
+                        target,
+                        state["radio_hz"],
+                    )
+                raise
+
+        def _retune_to(
+            target: int, waiters: list[Future[RetuneResult]], t0: float, state: dict[str, Any]
+        ) -> None:
+            nonlocal current_streaming_freq, retuned_freq
+
+            def stall() -> float:
+                return (time.monotonic() - t0) * 1000.0
+
+            previous = current_streaming_freq
+            if previous == target:
+                # Already there: nothing spans a tuning change, nothing restarts.
+                retuned_freq = target
+                state["answered"] = True
+                self._resolve_tune_waiters(
+                    waiters, self._tune_result("radio", target, stall(), tune_pos, tune_valid_from)
+                )
+                return
+            if self._sched_engine is not None:
+                self._sched_engine.stop("retuned")
+            self._request_end_recording(wait=False, reason="retune")
+            _ensure_stopped()
+            if self._config_generation != my_gen:
+                # A full reconfigure landed meanwhile: it wins, and completes
+                # these retunes once its stream reaches LO lock.
+                with self._tune_lock:
+                    self._tune_waiters[:0] = waiters
+                state["answered"] = True
+                return
+            error: str | None = None
+            try:
+                self._receiver.start_streaming(target)
+                tuned = target
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+                logger.exception("Retune to %d Hz failed; restoring %s Hz", target, previous)
+                try:
+                    if previous is None:
+                        raise RuntimeError("no previous frequency to restore") from exc
+                    self._receiver.start_streaming(previous)
+                    tuned = previous
+                except Exception:
+                    logger.exception("Restoring the frequency failed; full reconfigure")
+                    retuned_freq = None
+                    self._config_generation += 1
+                    state["answered"] = True
+                    # Settings go back to the old frequency so the full
+                    # reconfigure does not tune to the failed target.
+                    self._finish_failed_tune(
+                        waiters,
+                        RetuneResult(
+                            applied="reconfigure",
+                            requested_hz=target,
+                            center_freq_hz=None,
+                            lo_locked=None,
+                            lo_lock_ms=None,
+                            stall_ms=stall(),
+                            valid_from_utc=None,
+                            stream_position=None,
+                            error=error,
+                        ),
+                        target,
+                        previous,
+                    )
+                    return
+            state["radio_hz"] = tuned
+            stall_ms = stall()
+            current_streaming_freq = tuned
+            retuned_freq = tuned
+            self._tuned_hz = int(tuned)
+            # No sample of the new tuning is in the ring yet, so the boundary
+            # is the restart position.
+            boundary = self._pre_trigger_buf.mark_boundary()
+            _note_start()
+            # A manual start inside the stall snapshotted the old centre: end
+            # it here so no recording spans the tuning change.
+            if self._recording_state == "recording" and self._recording_center_hz != self._tuned_hz:
+                self._request_end_recording(wait=False, reason="retune")
+            res = self._tune_result("radio", target, stall_ms, boundary, tune_valid_from, error)
+            logger.info(
+                "Retuned to %d Hz in %.1f ms (lo_lock_ms=%s, position=%d)%s",
+                tuned,
+                stall_ms,
+                res.lo_lock_ms,
+                boundary,
+                f"; error: {error}" if error else "",
+            )
+            state["answered"] = True
+            if error is None:
+                self._retunes_total += 1
+                self._resolve_tune_waiters(waiters, res)
+            else:
+                self._finish_failed_tune(waiters, res, target, tuned)
 
         try:
             while self._running:
@@ -2030,12 +2372,25 @@ class StreamingProcessor:
                     if self._sched_engine is not None:
                         self._sched_engine.stop("retuned")
                     my_gen = self._config_generation
+                    self._full_reconfigures_total += 1
+                    retuned_freq = None
+                    # A pending retune is taken over: the reconfigure tunes to
+                    # the settings frequency, which already holds its target.
+                    target, waiters = _take_tune()
+                    if waiters:
+                        reconf_waiters = (reconf_waiters or []) + waiters
+                        reconf_target = target
                     self._reconfigure_receiver()
                     self._recompute_chunk_params()
                     self._lead_limit = self._compute_lead_limit()
                     logger.info("Receiver loop reconfigured")
 
-                freqs = self._build_frequency_list()
+                if self._tune_generation != my_tune_gen:
+                    _do_retune()
+                    if self._config_generation != my_gen:
+                        continue
+
+                freqs = [retuned_freq] if retuned_freq is not None else self._build_frequency_list()
                 logger.debug(
                     "Receiver loop: sweep %d freqs, running=%s",
                     len(freqs),
@@ -2049,16 +2404,30 @@ class StreamingProcessor:
                     if self._config_generation != my_gen:
                         logger.info("Receiver loop: breaking for reconfig")
                         break
+                    if self._tune_generation != my_tune_gen:
+                        break
 
                     # Only retune+restart when the frequency actually changes.
                     # Single-freq deployments stay continuously streaming.
                     _ensure_streaming(center_freq)
+                    if reconf_waiters is not None:
+                        self._resolve_tune_waiters(
+                            reconf_waiters,
+                            self._tune_result(
+                                "reconfigure", reconf_target, None, tune_pos, tune_valid_from
+                            ),
+                        )
+                        reconf_waiters = None
 
                     # Dwell at this frequency for DURATION_SEC
                     chunks_per_dwell = max(1, int(s.DURATION_SEC / self._chunk_duration))
 
                     for _ in range(chunks_per_dwell):
-                        if not self._running or self._config_generation != my_gen:
+                        if (
+                            not self._running
+                            or self._config_generation != my_gen
+                            or self._tune_generation != my_tune_gen
+                        ):
                             break
 
                         # Get a buffer — never block the receiver thread
@@ -2068,7 +2437,7 @@ class StreamingProcessor:
                             buf = np.zeros(self._chunk_samples, dtype=np.int32)
 
                         recv_time = time.monotonic()
-                        n = self._receiver.recv_chunk(buf)
+                        n = self._receiver.recv_chunk(buf, stop=_stop_read)
                         t_recv_done = time.monotonic()
                         self._count_live_chunk(n)
                         capture_time = self._capture_clock.chunk_start(
@@ -2078,14 +2447,19 @@ class StreamingProcessor:
                             time.time(),
                         )
 
-                        if n < len(buf):
+                        # A read cut short by a retune, reconfigure or stop: its
+                        # samples (old tuning) go to the ring, recordings and
+                        # scheduled captures, but not to PSD and bursts, which
+                        # assume whole chunks.
+                        interrupted = n < len(buf) and _stop_read()
+                        if n < len(buf) and not interrupted:
                             logger.warning("recv_chunk short: %d/%d samples", n, len(buf))
 
                         # Lossless replay with isolation: hold the ring write
                         # until the burst thread (and stage) are close enough
                         # behind that nothing isolation still needs is overwritten.
                         if not self._drop_on_overflow:
-                            self._wait_for_burst_lead(n, my_gen)
+                            self._wait_for_burst_lead(n, my_gen, my_tune_gen)
 
                         # Log this chunk's receive gaps at stream positions
                         # BEFORE the ring write, so a pre-roll read that
@@ -2140,10 +2514,13 @@ class StreamingProcessor:
                         # slot so no chunk is ever dropped, but poll ``_running``
                         # on a short timeout so shutdown can't wedge the thread on
                         # a full queue.
-                        if self._drop_on_overflow:
+                        if interrupted:
+                            with contextlib.suppress(queue.Full):
+                                self._buf_pool.put_nowait(buf)
+                        elif self._drop_on_overflow:
                             try:
                                 self._chunk_queue.put_nowait(
-                                    (buf, recv_time, chunk_start, capture_time)
+                                    (buf, recv_time, chunk_start, capture_time, center_freq)
                                 )
                             except queue.Full:
                                 self._dropped_chunks += 1
@@ -2153,7 +2530,8 @@ class StreamingProcessor:
                             while self._running:
                                 try:
                                     self._chunk_queue.put(
-                                        (buf, recv_time, chunk_start, capture_time), timeout=0.1
+                                        (buf, recv_time, chunk_start, capture_time, center_freq),
+                                        timeout=0.1,
                                     )
                                     break
                                 except queue.Full:
@@ -2186,9 +2564,21 @@ class StreamingProcessor:
         except Exception:
             logger.exception("Receiver loop crashed")
         finally:
-            if self._sched_engine is not None:
-                self._sched_engine.stop("stopped")
-            _ensure_stopped()
+            # A wedged USB link can make either stop raise; the waiters below
+            # must still be answered and the dispatch thread still signalled.
+            try:
+                if self._sched_engine is not None:
+                    self._sched_engine.stop("stopped")
+                _ensure_stopped()
+            except Exception:
+                logger.exception("Stopping the stream on exit failed")
+            # Retunes still pending will never be tuned: only settings applied.
+            with self._tune_lock:
+                left = self._tune_waiters + (reconf_waiters or [])
+                self._tune_waiters = []
+                target = self._tune_target if self._tune_target is not None else self._tuned_hz
+            if left:
+                self._resolve_tune_waiters(left, _settings_only(target))
             logger.info("Receiver loop exiting (running=%s)", self._running)
             _signal_stop(self._chunk_queue)
 
@@ -2483,6 +2873,7 @@ class StreamingProcessor:
         self._recording_freq_axis = None
         self._recording_time_res = 0.0
         self._recording_cal_offset = self._settings.CAL_OFFSET_DB
+        self._recording_center_hz = self._tuned_hz
         self._grid_rows = 0
         self._grid_dropped = 0
         self._grid_min = float("inf")
@@ -2501,6 +2892,12 @@ class StreamingProcessor:
         pre_data, pre_end = ring.read_tail_with_position(int(s.TRIGGER_PRE_SEC * s.BANDWIDTH))
         t_read = time.time()
         pre_start = pre_end - len(pre_data)
+        # Nothing spans a retune: samples before the latest boundary in the
+        # pre-roll were captured at the old tuning, so the file starts at it.
+        b = ring.boundary_in(pre_start, pre_end)
+        if b is not None:
+            pre_data = pre_data[b - pre_start :]
+            pre_start = b
         # Take only the buffered grid rows that actually cover this recording's
         # IQ. Grids reach the pre-buffer behind the chunk queue and worker pool,
         # so when that latency exceeds TRIGGER_PRE_SEC (the field default of
@@ -2931,7 +3328,7 @@ class StreamingProcessor:
                     rows=self._grid_rows,
                     num_bins=int(self._recording_freq_axis.shape[0]),
                     time_resolution_s=self._recording_time_res,
-                    center_freq_hz=self._settings.FREQUENCY_START,
+                    center_freq_hz=self._recording_center_hz,
                     bandwidth_hz=self._settings.BANDWIDTH,
                     freq_axis=self._recording_freq_axis,
                     grid_min=(0.0 if self._grid_min == float("inf") else self._grid_min),
@@ -3236,7 +3633,7 @@ class StreamingProcessor:
             "file": filename,
             "format": "sc16",
             "sample_rate_hz": sample_rate_hz,
-            "center_freq_hz": s.FREQUENCY_START,
+            "center_freq_hz": self._recording_center_hz,
             "bandwidth_hz": sample_rate_hz,
             "gain_db": gain_db,
             "start_time": start_dt.isoformat(),
@@ -3308,7 +3705,7 @@ class StreamingProcessor:
                         start_time=start_dt,
                         stop_time=stop_dt,
                         duration_sec=round(signal_duration, 3),
-                        sdr_center_freq_hz=float(s.FREQUENCY_START),
+                        sdr_center_freq_hz=float(self._recording_center_hz),
                         sample_rate_hz=float(s.BANDWIDTH),
                         gain_db=float(s.GAIN),
                         total_samples=total_samples,
@@ -3520,8 +3917,6 @@ class StreamingProcessor:
         """Pull chunks, submit to worker pool, collect results in order."""
         s = self._settings
         grid_config = self._make_grid_config()
-        freqs = self._build_frequency_list()
-        center_freq = freqs[0] if freqs else s.FREQUENCY_START
         my_gen = self._config_generation
 
         capture_num = 0
@@ -3549,8 +3944,6 @@ class StreamingProcessor:
                 if self._config_generation != my_gen:
                     my_gen = self._config_generation
                     grid_config = self._make_grid_config()
-                    freqs = self._build_frequency_list()
-                    center_freq = freqs[0] if freqs else s.FREQUENCY_START
                     logger.info("Dispatch loop reconfigured (bins=%d)", s.NUM_FFT_BINS)
 
                 # Drain completed futures before accepting more work
@@ -3570,7 +3963,9 @@ class StreamingProcessor:
                 if item is _STOP:
                     break
 
-                sc16_buf, recv_time, chunk_start, capture_time = item
+                # Each chunk carries the frequency it was received at: a chunk
+                # queued before a reconfigure keeps its own label.
+                sc16_buf, recv_time, chunk_start, capture_time, center_freq = item
                 capture_num += 1
 
                 # Too many in flight: drop (live) or, in lossless mode, block on
@@ -3858,9 +4253,15 @@ class StreamingProcessor:
                     logger.info("Burst detection: frequency axis changed; new window")
                     rolling_detector = None
 
+                # A grid from another centre (a retune) starts a fresh window
+                # labelled with the grid's own frequency.
+                if rolling_detector is not None and float(freq_hz) != float(
+                    rolling_detector._center_freq_hz
+                ):
+                    logger.info("Burst detection: centre changed; new window")
+                    rolling_detector = None
+
                 if rolling_detector is None:
-                    freqs = self._build_frequency_list()
-                    center_freq = freqs[0] if freqs else s.FREQUENCY_START
                     if len(psd_grid.time_axis) > 1:
                         time_res_s = psd_grid.time_axis[1] - psd_grid.time_axis[0]
                     else:
@@ -3870,7 +4271,7 @@ class StreamingProcessor:
                         eval_interval_rows=s.BURST_EVAL_INTERVAL_ROWS,
                         num_bins=s.NUM_FFT_BINS,
                         burst_config=burst_config,
-                        center_freq_hz=float(center_freq),
+                        center_freq_hz=float(freq_hz),
                         freq_axis=psd_grid.freq_axis,
                         time_resolution_s=time_res_s,
                     )

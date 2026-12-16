@@ -44,10 +44,16 @@ class _Metadata:
 class _Streamer:
     """Replays (n, error_code, tick) packets; tick None means no time_spec."""
 
-    def __init__(self, packets: list[tuple[int, str, int | None]]) -> None:
+    def __init__(self, packets: list[tuple[int, str, int | None]], spp: int = 100) -> None:
         self._packets = list(packets)
+        self._spp = spp
+        self.requests: list[int] = []
+
+    def get_max_num_samps(self) -> int:
+        return self._spp
 
     def recv(self, buf: Any, md: _Metadata, timeout: float) -> int:
+        self.requests.append(len(buf))
         n, err, tick = self._packets.pop(0)
         n = min(n, len(buf))
         md.error_code = err
@@ -74,10 +80,52 @@ def fake_uhd(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "uhd", SimpleNamespace(types=types, libpyuhd=libpyuhd))
 
 
-def _receiver(packets: list[tuple[int, str, int | None]]) -> Receiver:
-    rx = Receiver(ReceiverConfig(gain_db=30, bandwidth_hz=int(RATE), duration_sec=1.0))
-    rx.rx_streamer = _Streamer(packets)
+def _receiver(
+    packets: list[tuple[int, str, int | None]], rate: float = RATE, spp: int = 100
+) -> Receiver:
+    rx = Receiver(ReceiverConfig(gain_db=30, bandwidth_hz=int(rate), duration_sec=1.0))
+    rx.rx_streamer = _Streamer(packets, spp)
     return rx
+
+
+def test_each_recv_asks_for_one_2ms_slice_of_whole_packets(fake_uhd: None) -> None:
+    # 26 Msps: 2 ms is 52000 samples, rounded down to 25 packets of 2040.
+    rx = _receiver([(10**9, NONE, None)] * 3, rate=26e6, spp=2040)
+    assert rx.recv_chunk(np.zeros(120_000, dtype=np.int32)) == 120_000
+    assert rx.rx_streamer.requests == [51_000, 51_000, 18_000]
+
+
+def test_a_slice_is_at_least_one_packet(fake_uhd: None) -> None:
+    # 1000 samples/s: 2 ms is 2 samples, under one 100-sample packet.
+    rx = _receiver([(100, NONE, 5000), (100, NONE, 5100)])
+    assert rx.recv_chunk(np.zeros(200, dtype=np.int32)) == 200
+    assert rx.rx_streamer.requests == [100, 100]
+
+
+def test_stop_returns_the_samples_read_so_far(fake_uhd: None) -> None:
+    rx = _receiver([(10**9, NONE, None)] * 3, rate=26e6, spp=2040)
+    asked: list[int] = []
+
+    def stop() -> bool:
+        asked.append(len(rx.rx_streamer.requests))
+        return True
+
+    assert rx.recv_chunk(np.zeros(120_000, dtype=np.int32), stop=stop) == 51_000
+    assert rx.rx_streamer.requests == [51_000]
+    assert asked == [1], "stop is asked between recv calls, not before the first"
+
+
+def test_stop_not_asked_once_the_buffer_is_full(fake_uhd: None) -> None:
+    rx = _receiver([(100, NONE, 0)])
+    assert rx.recv_chunk(np.zeros(100, dtype=np.int32), stop=lambda: True) == 100
+
+
+def test_gap_in_the_second_slice_is_at_its_offset(fake_uhd: None) -> None:
+    rx = _receiver([(100, NONE, 5000), (100, NONE, 5100), (100, NONE, 5240)])
+    assert rx.recv_chunk(np.zeros(300, dtype=np.int32)) == 300
+    assert rx.rx_streamer.requests == [100, 100, 100]
+    assert rx.last_gaps == [(200, 40)]
+    assert (rx.overflow_events, rx.overflow_lost_samples) == (1, 40)
 
 
 def test_contiguous_packets_report_no_gap(fake_uhd: None) -> None:
@@ -142,8 +190,14 @@ def test_start_and_stop_streaming_reset_gap_tracking(
     rx.usrp = SimpleNamespace(
         set_rx_freq=lambda *a: None,
         get_rx_sensor=lambda *a: SimpleNamespace(to_bool=lambda: True),
+        get_rx_freq=lambda *a: 915_000_000.0,
+        get_time_now=lambda: SimpleNamespace(get_real_secs=lambda: 1.0),
     )
-    rx.rx_streamer = SimpleNamespace(issue_stream_cmd=lambda cmd: None)
+    rx.rx_streamer = SimpleNamespace(
+        issue_stream_cmd=lambda cmd: None,
+        get_max_num_samps=lambda: 8,
+        recv=lambda buf, md, timeout: 0,
+    )
     rx.start_streaming(915_000_000)
     rx.stop_streaming()
     assert calls == ["reset", "reset"]

@@ -20,11 +20,14 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from rfobserver.capture.mock_receiver import MockReceiver
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 @dataclass(frozen=True)
@@ -231,7 +234,7 @@ class SyntheticBurstReceiver(MockReceiver):
         packed[1::2] = noise_q
         out_buf[start:] = packed.view(np.int32)
 
-    def recv_chunk(self, out_buf: np.ndarray) -> int:
+    def recv_chunk(self, out_buf: np.ndarray, *, stop: Callable[[], bool] | None = None) -> int:
         n = len(out_buf)
         if self._pacing_factor > 0:
             chunk_duration = n / self._config.bandwidth_hz

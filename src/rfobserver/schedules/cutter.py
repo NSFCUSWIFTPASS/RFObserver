@@ -34,6 +34,8 @@ class RingReader(Protocol):
 
     def bounds(self) -> tuple[int, int]: ...
 
+    def boundary_in(self, start: int, end: int) -> int | None: ...
+
 
 @dataclass
 class RunSpec:
@@ -215,6 +217,14 @@ class RunCutter:
             p0 = chunk_start + target + before
             oldest = ring.bounds()[0] if ring is not None else chunk_start
             begin = max(p0, min(oldest, chunk_start))
+            if ring is not None:
+                # Nothing spans a retune: samples before a boundary were taken
+                # at the old tuning, so they count as late like overwritten
+                # ones. ``end`` is chunk_start + 1 so a boundary at the chunk
+                # itself (the first chunk after a retune) also clips.
+                b = ring.boundary_in(begin, chunk_start + 1)
+                if b is not None:
+                    begin = b
             data = None
             if ring is not None and begin < chunk_start:
                 data = ring.read_range(begin, chunk_start)

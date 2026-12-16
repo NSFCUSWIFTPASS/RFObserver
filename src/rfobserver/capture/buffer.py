@@ -212,6 +212,7 @@ class CircularBuffer:
         self._max_samples = max_samples
         self._write_pos = 0
         self._total_written = 0
+        self._boundaries: deque[int] = deque()
         self._lock = threading.Lock()
 
     @property
@@ -286,6 +287,29 @@ class CircularBuffer:
             self._buffer[:] = 0
             self._write_pos = 0
             self._total_written = 0
+            self._boundaries.clear()
+
+    def mark_boundary(self) -> int:
+        """Record a retune boundary at the current write position and return it.
+
+        Samples before it were captured at the old tuning, samples from it on at
+        the new one. Boundaries older than the oldest held sample are pruned.
+        """
+        with self._lock:
+            pos = self._total_written
+            self._boundaries.append(pos)
+            oldest = pos - self._max_samples
+            while self._boundaries and self._boundaries[0] < oldest:
+                self._boundaries.popleft()
+            return pos
+
+    def boundary_in(self, start: int, end: int) -> int | None:
+        """The latest boundary ``b`` with ``start < b < end``, or None."""
+        with self._lock:
+            for b in reversed(self._boundaries):
+                if b < end and b > start:
+                    return b
+            return None
 
     @property
     def oldest_position(self) -> int:

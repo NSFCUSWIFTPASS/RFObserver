@@ -513,6 +513,7 @@ class TestConfigApply:
 
     def test_apply_frequency_triggers_reconfigure(self, client_with_processor):
         client, settings, processor = client_with_processor
+        del processor.retune  # a processor without retune() takes the reconfigure path
         resp = client.post("/config/apply", json={"frequency_start": "900000000"})
         assert resp.status_code == 200
         assert settings.FREQUENCY_START == 900_000_000
@@ -1592,3 +1593,21 @@ def test_zms_status_carries_the_annotation_counters(client_with_processor):
     ann = client.get("/api/zms/status").json()["annotations"]
     assert ann["enabled"] is False
     assert ann["sent"] == 7 and ann["pending"] == 0 and ann["dropped_batch_error"] == 0
+
+
+def test_health_reports_tuning_status(settings):
+    app = create_app(settings)
+    sup = MagicMock(active=True, gave_up=False, consecutive_crashes=0)
+    sup.processor.receive_loss.return_value = {"overflow_events": 0, "overflow_lost_samples": 0}
+    tuning = {
+        "center_freq_hz": 915e6,
+        "last_retune_utc": None,
+        "last_retune": None,
+        "retunes_total": 0,
+        "full_reconfigures_total": 0,
+    }
+    sup.processor.tuning_status.return_value = tuning
+    app.state.supervisor = sup
+    app.state.beacon = None
+    data = TestClient(app).get("/api/health").json()
+    assert data["tuning"] == tuning

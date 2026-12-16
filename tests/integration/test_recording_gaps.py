@@ -59,8 +59,8 @@ class _GapReceiver(MockReceiver):
         self._offset = offset
         self._calls = 0
 
-    def recv_chunk(self, out_buf):  # type: ignore[no-untyped-def]
-        n = super().recv_chunk(out_buf)
+    def recv_chunk(self, out_buf, *, stop=None):  # type: ignore[no-untyped-def]
+        n = super().recv_chunk(out_buf, stop=stop)
         self.last_gaps = [(self._offset, self._lost)] if self._calls in self._gap_on else []
         if self.last_gaps:
             self.overflow_events += 1

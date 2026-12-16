@@ -55,6 +55,8 @@ _DOWNLOAD_HEADERS = (
 _STATS_FIELDS = ("start_time", "pwr_avg", "kurtosis")
 # Fleet high-sensitivity start: the health probe that sorts out offline
 # sensors, and each start or rollback call.
+# Longer than the sensor's own 5 s wait for a retune to complete.
+RETUNE_TIMEOUT_SEC = 8.0
 _HS_PROBE_TIMEOUT_SEC = 3.0
 _HS_START_TIMEOUT_SEC = 5.0
 _HS_RUN_ID = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -598,6 +600,79 @@ def create_fleet_app(
             status = 502
         content = {
             "id": sid,
+            "results": {i: results[i] for i in dict.fromkeys(ids)},
+            "warnings": sorted(warnings),
+        }
+        return Response(
+            content=json.dumps(content), status_code=status, media_type="application/json"
+        )
+
+    @app.post("/fleet/api/retune")
+    async def fleet_retune(request: Request) -> Response:
+        """Retune the chosen sensors to one frequency in parallel; each
+        sensor's ``/config/apply`` answer is reported per sensor."""
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="The body must be a JSON object")
+        ids = body.get("sensors")
+        if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+            raise HTTPException(status_code=400, detail="sensors must list at least one sensor id")
+        unknown = [i for i in ids if registry.get(i) is None]
+        if unknown:
+            raise HTTPException(status_code=400, detail=f"Unknown sensors: {', '.join(unknown)}")
+        freq = body.get("frequency_start")
+        end = body.get("frequency_end", freq)
+        for name, v in (("frequency_start", freq), ("frequency_end", end)):
+            if not isinstance(v, int) or isinstance(v, bool):
+                raise HTTPException(status_code=400, detail=f"{name} must be an integer (Hz)")
+        payload = {"frequency_start": freq, "frequency_end": end}
+        results: dict[str, dict[str, Any]] = {}
+        warnings: list[str] = []
+
+        async def one(s: Sensor) -> None:
+            t0 = time.monotonic()
+            try:
+                reply = await hub.send(
+                    s, "POST", "config/apply", payload, timeout=RETUNE_TIMEOUT_SEC
+                )
+            except httpx.HTTPError as exc:
+                results[s.id] = {
+                    "ok": False,
+                    "status": 502,
+                    "detail": f"{type(exc).__name__}: {exc}",
+                    "retune": None,
+                    "elapsed_ms": round((time.monotonic() - t0) * 1000, 1),
+                }
+                return
+            elapsed = round((time.monotonic() - t0) * 1000, 1)
+            data = _reply_json(reply)
+            ok = reply.status == 200
+            retune = data.get("retune") if ok and isinstance(data, dict) else None
+            results[s.id] = {
+                "ok": ok,
+                "status": reply.status,
+                "detail": None if ok else _detail(data, reply.status),
+                "retune": retune,
+                "elapsed_ms": elapsed,
+            }
+            # Only a parsed reply without a retune block says it reconfigured;
+            # a garbled or non-JSON 200 says nothing either way.
+            if ok and isinstance(data, dict) and retune is None:
+                warnings.append(
+                    f"{s.id}: retuned with a full reconfigure (sweeping or other settings changed)"
+                )
+
+        await asyncio.gather(*(one(registry.get(i)) for i in dict.fromkeys(ids)))  # type: ignore[arg-type]
+        if any(r["ok"] for r in results.values()):
+            status = 200
+        elif any(400 <= r["status"] < 500 for r in results.values()):
+            status = 400
+        else:
+            status = 502
+        content = {
             "results": {i: results[i] for i in dict.fromkeys(ids)},
             "warnings": sorted(warnings),
         }

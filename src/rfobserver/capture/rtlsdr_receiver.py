@@ -32,11 +32,15 @@ import queue
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from rfobserver.capture.receiver import CaptureResult, RawCapture, ReceiverConfig
+from rfobserver.capture.tuning import TuneInfo
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -117,6 +121,7 @@ class RtlSdrReceiver:
         self.gain_db: float | None = None  # the tuner gain actually set
         self.last_gaps: list[tuple[int, int]] = []
         self.last_device_time: float | None = None
+        self.last_tune: TuneInfo | None = None
         self.overflow_events = 0
         self.overflow_lost_samples = 0
 
@@ -224,9 +229,20 @@ class RtlSdrReceiver:
         if r != 0 and self._streaming:
             logger.error("RTL-SDR async read ended with error %d", r)
 
+    def rx_freq_range(self) -> tuple[float, float]:
+        return (24e6, 1.766e9)
+
     def start_streaming(self, center_freq_hz: int) -> None:
         with self._lock:
             self._lib.rtlsdr_set_center_freq(self._dev, int(center_freq_hz))
+            self.last_tune = TuneInfo(
+                requested_hz=int(center_freq_hz),
+                center_freq_hz=float(self._lib.rtlsdr_get_center_freq(self._dev)),
+                lo_locked=None,
+                lo_lock_ms=None,
+                locked_device_time=None,
+                locked_host_time=time.time(),
+            )
             if self._streaming:
                 return  # retuned in place; the stream continues
             self._lib.rtlsdr_reset_buffer(self._dev)
@@ -255,7 +271,9 @@ class RtlSdrReceiver:
         self._pending = b""
         self._drop_pending = 0
 
-    def recv_chunk(self, out_buf: np.ndarray[Any, Any]) -> int:
+    def recv_chunk(
+        self, out_buf: np.ndarray[Any, Any], *, stop: Callable[[], bool] | None = None
+    ) -> int:
         """Fill *out_buf* (int32, SC16) from the stream; returns samples written.
 
         Blocks dropped while the pipeline was behind are reported as one gap

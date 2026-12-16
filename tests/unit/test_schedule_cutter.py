@@ -114,6 +114,41 @@ def test_start_older_than_the_ring_fills_the_head() -> None:
     assert cut.status == "partial"
 
 
+@pytest.mark.parametrize("boundary_chunk", [3, 2], ids=["at_the_chunk", "inside_the_ring"])
+def test_ring_read_never_crosses_a_retune_boundary(boundary_chunk: int) -> None:
+    # A run whose start falls before a retune, opened on a chunk after it
+    # (the engine was stopped at the retune, so the run begins late): samples
+    # before the boundary were taken at the old tuning and must not be read.
+    st = Stream()
+    for c in range(3):
+        if c == boundary_chunk:
+            st.ring.mark_boundary()
+        st.feed(RunCutter(spec(0, 1)), c)
+    if boundary_chunk == 3:
+        st.ring.mark_boundary()  # the first chunk after the retune starts at it
+    boundary = boundary_chunk * N
+    reads: list[tuple[int, int]] = []
+    real_read = st.ring.read_range
+
+    def spy_read(start: int, end: int) -> Any:
+        reads.append((start, end))
+        return real_read(start, end)
+
+    st.ring.read_range = spy_read  # type: ignore[method-assign]
+    cut = RunCutter(spec(T0 * 1000 + 120, 200))  # sample 120: before the boundary
+    ops = st.feed(cut, 3)
+    out = flatten(ops)
+    late = boundary - 120
+    assert len(out) == 200
+    assert np.all(out[:late] == 0)
+    assert np.array_equal(out[late:], np.arange(boundary, 120 + 200))
+    assert all(start >= boundary for start, _ in reads)
+    info = cut.info()
+    assert info["late_start_samples"] == late and info["gaps"] == [[0, late]]
+    assert info["stream_start"] == boundary
+    assert cut.status == "partial"
+
+
 def test_gap_inside_the_window_is_zero_filled() -> None:
     cut = RunCutter(spec(T0 * 1000 + 50, 250))
     st = Stream()

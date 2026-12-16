@@ -16,11 +16,29 @@ import time
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
 
+from rfobserver.capture.tuning import TuneInfo
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 logger = logging.getLogger(__name__)
+
+_LO_LOCK_MAX_WAIT_SEC = 1.0
+_DRAIN_MAX_SEC = 1.0
+# Per-call timeout while draining after stop_cont, until a packet carries
+# end_of_burst, so a slow last packet is still drained.
+_DRAIN_RECV_TIMEOUT = 0.1
+# Per-call timeout once end_of_burst has been seen. On the B200mini UHD flags
+# end_of_burst on the last TWO packets (a full one, then a short one right
+# after it; measured 2026-12-16), so the drain reads on until a call returns 0.
+_DRAIN_AFTER_EOB_TIMEOUT = 0.002
+# Most samples one recv() call asks for while streaming, so a retune can
+# interrupt a chunk read within about this long.
+RECV_SLICE_SEC = 0.002
 
 
 @dataclass
@@ -57,7 +75,7 @@ class IReceiver(Protocol):
 
     # Streaming capture
     def start_streaming(self, center_freq_hz: int) -> None: ...
-    def recv_chunk(self, out_buf: np.ndarray) -> int: ...
+    def recv_chunk(self, out_buf: np.ndarray, *, stop: Callable[[], bool] | None = None) -> int: ...
     def stop_streaming(self) -> None: ...
 
     # UHD overflow loss: gaps from the last recv_chunk() as
@@ -68,6 +86,10 @@ class IReceiver(Protocol):
     # Device time (seconds) of the last recv_chunk()'s first sample, or None
     # when the receiver has no clock (see capture/clock.py).
     last_device_time: float | None
+    # What the last start_streaming() tuned to (None before the first call).
+    last_tune: TuneInfo | None
+
+    def rx_freq_range(self) -> tuple[float, float]: ...
 
     # Lifecycle
     def initialize(self) -> None: ...
@@ -102,6 +124,8 @@ class Receiver:
         self.overflow_events = 0
         self.overflow_lost_samples = 0
         self.last_device_time: float | None = None
+        self.last_tune: TuneInfo | None = None
+        self._drain_buf: np.ndarray | None = None
         self._stream_rate = float(receiver_config.bandwidth_hz)
         self._next_tick: int | None = None
 
@@ -112,6 +136,14 @@ class Receiver:
     @property
     def config(self) -> ReceiverConfig:
         return self._config
+
+    def rx_freq_range(self) -> tuple[float, float]:
+        """Tunable RX range in Hz; a generic USRP range when no device is open."""
+        usrp = self.usrp
+        if usrp is None:
+            return (70e6, 6e9)
+        rng = usrp.get_rx_freq_range(0)
+        return (float(rng.start()), float(rng.stop()))
 
     def initialize(self) -> None:
         import uhd
@@ -233,12 +265,27 @@ class Receiver:
             self.usrp.set_rx_freq(uhd.libpyuhd.types.tune_request(center_freq_hz), 0)
 
             # Wait for LO lock
-            max_wait = 1.0
+            max_wait = _LO_LOCK_MAX_WAIT_SEC
             start = time.monotonic()
+            locked = True
             while not self.usrp.get_rx_sensor("lo_locked", 0).to_bool():
                 if time.monotonic() - start > max_wait:
                     logger.error("LO failed to lock within %.1fs", max_wait)
+                    locked = False
                     break
+            lo_lock_ms = (time.monotonic() - start) * 1000.0
+
+            # Read the tune state after lock and before the stream starts.
+            actual_hz = float(self.usrp.get_rx_freq(0))
+            device_time = float(self.usrp.get_time_now().get_real_secs())
+            self.last_tune = TuneInfo(
+                requested_hz=int(center_freq_hz),
+                center_freq_hz=actual_hz,
+                lo_locked=locked,
+                lo_lock_ms=lo_lock_ms,
+                locked_device_time=device_time,
+                locked_host_time=time.time(),
+            )
 
             self._reset_gap_tracking()
             stream_cmd = uhd.types.StreamCMD(uhd.types.StreamMode.start_cont)
@@ -248,11 +295,14 @@ class Receiver:
 
         logger.info("Started continuous streaming at %d Hz", center_freq_hz)
 
-    def recv_chunk(self, out_buf: np.ndarray) -> int:
+    def recv_chunk(self, out_buf: np.ndarray, *, stop: Callable[[], bool] | None = None) -> int:
         """Fill *out_buf* (int32, SC16) with samples from the running stream.
 
         Calls ``rx_streamer.recv()`` in a loop until the buffer is full and
-        returns the number of samples received. A UHD overflow ("O") drops
+        returns the number of samples received. Each call asks for at most
+        ``RECV_SLICE_SEC`` of samples in whole packets (at least one), and
+        between calls a *stop* that returns True ends the read early with the
+        samples received so far. A UHD overflow ("O") drops
         samples between packets; every packet carries a time_spec, so the loss
         before a packet is measured exactly in integer ticks and reported via
         ``last_gaps`` (offsets into *out_buf*) and the cumulative
@@ -268,9 +318,11 @@ class Receiver:
         rx_md = uhd.types.RXMetadata()
         gaps: list[tuple[int, int]] = []
         first_time: float | None = None
+        spp = int(self.rx_streamer.get_max_num_samps())
+        per_call = max(spp, int(self._stream_rate * RECV_SLICE_SEC) // spp * spp)
 
         while total < target:
-            n = self.rx_streamer.recv(out_buf[total:], rx_md, timeout=1.0)
+            n = self.rx_streamer.recv(out_buf[total : total + per_call], rx_md, timeout=1.0)
             if rx_md.error_code == uhd.types.RXMetadataErrorCode.overflow:
                 logger.warning("UHD overflow (O): lost samples")
             elif rx_md.error_code != uhd.types.RXMetadataErrorCode.none:
@@ -290,13 +342,40 @@ class Receiver:
                 else:
                     self._next_tick = None
             total += n
+            if stop is not None and total < target and stop():
+                break
 
         self.last_gaps = gaps
         self.last_device_time = first_time
         return total
 
+    def _drain(self) -> None:
+        """Read out packets still queued after stop_cont.
+
+        Without this, samples from the old frequency would be read after the
+        next start (measured: up to 9k samples at 26 Msps, 265k at 56 Msps).
+        """
+        import uhd
+
+        assert self.rx_streamer is not None
+        if self._drain_buf is None:
+            self._drain_buf = np.zeros(self.rx_streamer.get_max_num_samps(), dtype=np.int32)
+        md = uhd.types.RXMetadata()
+        deadline = time.monotonic() + _DRAIN_MAX_SEC
+        # Do not stop at the first end_of_burst: on the B200mini UHD flags it on
+        # the last two packets, and one left queued would be read as the next
+        # stream's first packet (a false overflow gap the size of the stall).
+        # After end_of_burst, read with a short timeout until the stream is quiet.
+        timeout = _DRAIN_RECV_TIMEOUT
+        while self.rx_streamer.recv(self._drain_buf, md, timeout) > 0:
+            if md.end_of_burst:
+                timeout = _DRAIN_AFTER_EOB_TIMEOUT
+            if time.monotonic() > deadline:
+                logger.warning("Stream drain did not finish within %.1fs", _DRAIN_MAX_SEC)
+                break
+
     def stop_streaming(self) -> None:
-        """Stop the continuous stream."""
+        """Stop the continuous stream and drain samples still in flight."""
         import uhd
 
         assert self.rx_streamer is not None
@@ -304,6 +383,7 @@ class Receiver:
         stream_cmd = uhd.types.StreamCMD(uhd.types.StreamMode.stop_cont)
         stream_cmd.stream_now = True
         self.rx_streamer.issue_stream_cmd(stream_cmd)
+        self._drain()
         self._streaming = False
         self._reset_gap_tracking()
         logger.info("Stopped continuous streaming")

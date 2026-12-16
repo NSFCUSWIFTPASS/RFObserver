@@ -12,6 +12,7 @@ Design: docs/superpowers/specs/2026-09-28-burst-isolation-streaming-design.md
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import logging
 import queue
 import threading
@@ -84,6 +85,10 @@ class RingSource:
     def read_range(self, start: int, end: int) -> np.ndarray[Any, np.dtype[Any]] | None:
         return self._ring.read_range(start, end)
 
+    def boundary_in(self, start: int, end: int) -> int | None:
+        """The latest retune boundary inside ``(start, end)``, or None."""
+        return self._ring.boundary_in(start, end)
+
     def read_all(self) -> np.ndarray[Any, np.dtype[Any]] | None:
         return None
 
@@ -106,6 +111,21 @@ class WholeCaptureSource:
         if self._iq is None:
             self._iq = iq_to_complex(np.frombuffer(self._bytes, dtype=np.int32))
         return self._iq
+
+
+def _clip_at_boundaries(rng: BurstRange, burst: BurstFingerprint, src: RingSource) -> BurstRange:
+    """Clip a read range so it never crosses a retune boundary: samples on
+    the far side of one were captured at another tuning. The cut keeps the
+    side holding the burst's own first sample (before guard padding). Each
+    clip strictly shrinks the range and keeps it non-empty, since
+    ``boundary_in`` only returns ``start < b < stop``."""
+    own_start = burst.start_sample if burst.start_sample is not None else rng.start
+    while (b := src.boundary_in(rng.start, rng.stop)) is not None:
+        if own_start >= b:
+            rng = dataclasses.replace(rng, start=b)
+        else:
+            rng = dataclasses.replace(rng, stop=b)
+    return rng
 
 
 @dataclass
@@ -409,6 +429,8 @@ class IsolationStage:
             rng = burst_read_range(
                 cand.burst, sample_rate_hz=batch.sample_rate_hz, max_burst_sec=max_sec
             )
+            if rng is not None and isinstance(src, RingSource):
+                rng = _clip_at_boundaries(rng, cand.burst, src)
             work = _Work(cand, rng)
             if rng is None or not isinstance(src, RingSource):
                 lazy_works.append(work)

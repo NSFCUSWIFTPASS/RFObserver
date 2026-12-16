@@ -175,7 +175,11 @@
         tile.el.querySelector(".fleet-swatch").style.background = s.colour;
         tile.el.querySelector(".fleet-tile-label").textContent = s.label;
         tile.el.querySelector(".fleet-tile-host").textContent = s.label === s.id ? "" : s.id;
-        tile.el.querySelector(".fleet-tile-open").href = s.base_url + "/live/";
+        // The master's own sensor is reached on the host this page came from.
+        const base = s.self_port
+            ? location.protocol + "//" + location.hostname + ":" + s.self_port
+            : s.base_url;
+        tile.el.querySelector(".fleet-tile-open").href = base + "/live/";
     }
 
     function sizeTile(tile) {

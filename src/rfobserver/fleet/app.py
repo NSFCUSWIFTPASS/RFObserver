@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import logging
 import re
@@ -90,12 +91,20 @@ def create_fleet_app(
     state_dir: Path,
     *,
     mdns: bool = True,
+    self_sensor: tuple[str, str, int] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     live_connect: Callable[[str], contextlib.AbstractAsyncContextManager[LiveSocket]] | None = None,
 ) -> FastAPI:
     """The fleet app, keeping its state (fleet.json, prefs.json) in ``state_dir``.
-    ``transport`` and ``live_connect`` replace the network in tests."""
+    ``self_sensor`` is ``(id, address, port)`` of the master's own sensor,
+    pinned in the list; without it, a ``self`` entry left from an earlier run
+    becomes ``manual``. ``transport`` and ``live_connect`` replace the network
+    in tests."""
     registry = Registry(state_dir / "fleet.json")
+    if self_sensor is not None:
+        registry.set_self(*self_sensor)
+    else:
+        registry.clear_self()
     hub = SensorHub(registry, transport=transport)
     live = LiveHub(registry, hub, connect=live_connect)
     prefs = _Prefs(state_dir / "prefs.json")
@@ -144,13 +153,25 @@ def create_fleet_app(
             raise HTTPException(status_code=404, detail=f"no sensor {sensor_id!r}")
         return s
 
-    def _chart_sensors() -> list[dict[str, Any]]:
+    def _browser_url(sensor: Sensor, request: Request) -> str:
+        """The sensor's page as the browser should open it. The master's own
+        sensor is proxied on 127.0.0.1 (or WEB_HOST), which the browser cannot
+        reach, so its link is the host the browser used with the sensor's port."""
+        host = request.url.hostname
+        if sensor.source != "self" or not host:
+            return sensor.base_url
+        return dataclasses.replace(sensor, address=host).base_url
+
+    def _describe(sensor: Sensor, request: Request) -> dict[str, Any]:
+        return {**hub.describe(sensor), "base_url": _browser_url(sensor, request)}
+
+    def _chart_sensors(request: Request) -> list[dict[str, Any]]:
         return [
             {
                 "id": s.id,
                 "label": hub.display_label(s),
                 "colour": s.colour,
-                "base_url": s.base_url,
+                "base_url": _browser_url(s, request),
                 "online": hub.status(s.id).online,
             }
             for s in registry.all()
@@ -171,14 +192,18 @@ def create_fleet_app(
             return templates.TemplateResponse(
                 request,
                 "fleet_sensors.html",
-                {"ui_theme": prefs.theme(), "first_run": True, "fleet_nav": _chart_sensors()},
+                {
+                    "ui_theme": prefs.theme(),
+                    "first_run": True,
+                    "fleet_nav": _chart_sensors(request),
+                },
             )
         fleet = {
             "apiBase": f"/fleet/s/{selected.id}",
-            "sensorUrl": selected.base_url,
+            "sensorUrl": _browser_url(selected, request),
             "selected": selected.id,
             "colour": selected.colour,
-            "sensors": _chart_sensors(),
+            "sensors": _chart_sensors(request),
         }
         return templates.TemplateResponse(
             request,
@@ -198,7 +223,7 @@ def create_fleet_app(
         return templates.TemplateResponse(
             request,
             "fleet_live.html",
-            {"ui_theme": prefs.theme(), "fleet_nav": _chart_sensors()},
+            {"ui_theme": prefs.theme(), "fleet_nav": _chart_sensors(request)},
         )
 
     @app.websocket("/fleet/ws/live")
@@ -238,12 +263,12 @@ def create_fleet_app(
         return templates.TemplateResponse(
             request,
             "fleet_detections.html",
-            {"ui_theme": prefs.theme(), "sensors": _chart_sensors()},
+            {"ui_theme": prefs.theme(), "sensors": _chart_sensors(request)},
         )
 
     @app.get("/captures", response_class=HTMLResponse)
     async def captures_page(request: Request) -> Any:
-        sensors = _chart_sensors()
+        sensors = _chart_sensors(request)
         return templates.TemplateResponse(
             request,
             "captures.html",
@@ -265,7 +290,7 @@ def create_fleet_app(
         return templates.TemplateResponse(
             request,
             "fleet_sensors.html",
-            {"ui_theme": prefs.theme(), "first_run": False, "fleet_nav": _chart_sensors()},
+            {"ui_theme": prefs.theme(), "first_run": False, "fleet_nav": _chart_sensors(request)},
         )
 
     @app.get("/settings", include_in_schema=False)
@@ -275,8 +300,8 @@ def create_fleet_app(
     # --- sensor list ---
 
     @app.get("/fleet/api/sensors")
-    async def list_sensors() -> dict[str, Any]:
-        return {"sensors": [hub.describe(s) for s in registry.all()]}
+    async def list_sensors(request: Request) -> dict[str, Any]:
+        return {"sensors": [_describe(s, request) for s in registry.all()]}
 
     @app.post("/fleet/api/sensors")
     async def add_sensor(request: Request) -> dict[str, Any]:
@@ -297,7 +322,7 @@ def create_fleet_app(
             ) from None
         s = registry.add(str(ident["id"]), host, port, source="manual")
         await hub.refresh(s)
-        return hub.describe(s)
+        return _describe(s, request)
 
     @app.patch("/fleet/api/sensors/{sensor_id}")
     async def update_sensor(sensor_id: str, request: Request) -> dict[str, Any]:
@@ -311,11 +336,14 @@ def create_fleet_app(
         )
         if s is None:
             raise HTTPException(status_code=404, detail=f"no sensor {sensor_id!r}")
-        return hub.describe(s)
+        return _describe(s, request)
 
     @app.delete("/fleet/api/sensors/{sensor_id}")
     async def remove_sensor(sensor_id: str) -> dict[str, Any]:
         if not registry.remove(sensor_id):
+            s = _sensor_or_404(sensor_id)
+            if s.source == "self":
+                raise HTTPException(status_code=409, detail="This is the master's own sensor")
             raise HTTPException(status_code=404, detail=f"no sensor {sensor_id!r}")
         return {"removed": sensor_id}
 

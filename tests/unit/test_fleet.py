@@ -558,3 +558,115 @@ def test_advertised_addresses_honour_bind_host() -> None:
     assert local_ipv4_addresses("10.1.2.3") == ["10.1.2.3"]
     for addr in local_ipv4_addresses():
         assert not addr.startswith("127.")
+
+
+# --- the master's own sensor (a pinned "self" entry) ---
+
+
+def test_set_self_pins_and_keeps_slot(tmp_path: Path) -> None:
+    reg = Registry(tmp_path / "fleet.json")
+    reg.seen_on_mdns("jet1", ["10.1.42.31"], 80)
+    reg.seen_on_mdns("jet2", ["10.1.42.32"], 80)
+    s = reg.set_self("jet1", "127.0.0.1", 8080)
+    assert (s.source, s.slot, s.port, s.address) == ("self", 0, 8080, "127.0.0.1")
+    assert len(reg.all()) == 2
+    # It survives a restart, still one entry in the same slot.
+    again = Registry(tmp_path / "fleet.json")
+    assert [(x.id, x.slot, x.source) for x in again.all()] == [
+        ("jet1", 0, "self"),
+        ("jet2", 1, "mdns"),
+    ]
+
+
+def test_set_self_upgrades_a_manual_entry_and_demotes_the_old_self(tmp_path: Path) -> None:
+    reg = Registry(tmp_path / "fleet.json")
+    reg.add("jet1", "10.1.42.31", 80, source="manual")
+    reg.add("jet2", "10.1.42.32", 80, source="manual")
+    reg.set_self("jet1", "127.0.0.1", 8080)
+    s = reg.set_self("jet2", "127.0.0.1", 8081)
+    assert (s.source, s.slot) == ("self", 1)
+    old = reg.get("jet1")
+    assert old is not None and (old.source, old.slot) == ("manual", 0)
+    # A new id gets a fresh slot.
+    assert reg.set_self("jet3", "127.0.0.1", 8080).slot == 2
+    assert [x.source for x in reg.all()] == ["manual", "manual", "self"]
+
+
+def test_mdns_never_overwrites_self(tmp_path: Path) -> None:
+    reg = Registry(tmp_path / "fleet.json")
+    reg.set_self("jet1", "127.0.0.1", 8080)
+    s = reg.seen_on_mdns("jet1", ["10.1.42.31"], 8080)
+    assert (s.address, s.port, s.source) == ("127.0.0.1", 8080, "self")
+    assert [x.id for x in reg.all()] == ["jet1"]
+    # A manual add of the same id does not move it either.
+    s = reg.add("jet1", "10.1.42.31", 80, source="manual")
+    assert (s.address, s.port, s.source) == ("127.0.0.1", 8080, "self")
+
+
+def test_clear_self_demotes_to_manual(tmp_path: Path) -> None:
+    reg = Registry(tmp_path / "fleet.json")
+    reg.add("other", "10.0.0.1", 80, source="manual")
+    reg.set_self("jet1", "127.0.0.1", 8080)
+    assert not reg.remove("jet1")
+    reg.clear_self()
+    s = reg.get("jet1")
+    assert s is not None and (s.source, s.slot) == ("manual", 1)
+    assert reg.remove("jet1")
+
+
+@pytest.fixture
+def self_client(tmp_path: Path, fake: FakeSensors) -> Any:
+    fake.add("jet1", "127.0.0.1", 8080)
+    fake.add("a", "10.0.0.1")
+    app = create_fleet_app(
+        tmp_path, mdns=False, transport=fake.transport(), self_sensor=("jet1", "127.0.0.1", 8080)
+    )
+    with TestClient(app) as client:
+        yield client
+
+
+def test_self_cannot_be_removed_via_api(self_client: TestClient) -> None:
+    r = self_client.delete("/fleet/api/sensors/jet1")
+    assert r.status_code == 409
+    assert "master's own sensor" in r.json()["detail"]
+    assert self_client.delete("/fleet/api/sensors/zz").status_code == 404
+
+
+def test_self_link_uses_browser_host(self_client: TestClient, fake: FakeSensors) -> None:
+    self_client.post("/fleet/api/sensors", json={"address": "10.0.0.1"})
+    for host in ("10.1.42.31", "10.1.42.31:80"):
+        sensors = self_client.get("/fleet/api/sensors", headers={"host": host}).json()["sensors"]
+        urls = {s["id"]: s["base_url"] for s in sensors}
+        assert urls == {"jet1": "http://10.1.42.31:8080", "a": "http://10.0.0.1"}
+    page = self_client.get("/?sensor=jet1", headers={"host": "10.1.42.31"}).text
+    assert '"sensorUrl": "http://10.1.42.31:8080"' in page
+    assert "127.0.0.1" not in page
+    # The proxy still reaches the sensor on its own address.
+    fake.calls.clear()
+    r = self_client.get("/fleet/s/jet1/api/health", headers={"host": "10.1.42.31"})
+    assert r.status_code == 200 and r.json()["sensor"] == "jet1"
+    assert "127.0.0.1:8080/api/health" in fake.calls
+    # The Live page builds the self link from its own host and this port.
+    roster = {s["id"]: s for s in self_client.app.state.live.roster()["sensors"]}  # type: ignore[attr-defined]
+    assert (roster["jet1"]["self_port"], roster["a"]["self_port"]) == (8080, None)
+
+
+def test_fleet_app_without_self_demotes_a_stale_self(tmp_path: Path, fake: FakeSensors) -> None:
+    Registry(tmp_path / "fleet.json").set_self("jet1", "127.0.0.1", 8080)
+    app = create_fleet_app(tmp_path, mdns=False, transport=fake.transport())
+    with TestClient(app) as client:
+        assert client.delete("/fleet/api/sensors/jet1").status_code == 200
+
+
+def test_cli_self_flags_must_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rfobserver import cli
+
+    for extra in (["--self", "127.0.0.1:8080"], ["--self-id", "jet1"]):
+        monkeypatch.setattr("sys.argv", ["rfobserver", "fleet", *extra])
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+        assert exc.value.code == 2
+    monkeypatch.setattr("sys.argv", ["rfobserver", "fleet", "--self", "a/b", "--self-id", "j"])
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 2

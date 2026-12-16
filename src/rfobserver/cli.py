@@ -87,8 +87,19 @@ def main() -> None:
     fleet_p.add_argument(
         "--no-mdns", action="store_true", help="Do not look for sensors on the local network"
     )
+    fleet_p.add_argument(
+        "--self",
+        dest="self_addr",
+        metavar="ADDR:PORT",
+        help="Address of the master's own sensor page; it is always listed (needs --self-id)",
+    )
+    fleet_p.add_argument(
+        "--self-id", metavar="ID", help="Hostname (sensor id) of the master's own sensor"
+    )
 
     args = parser.parse_args()
+    if args.command == "fleet":
+        args.self_sensor = _fleet_self(fleet_p, args)
 
     if args.version:
         from rfobserver.__about__ import __version__
@@ -188,6 +199,24 @@ def _run_web(args: argparse.Namespace) -> None:
     uvicorn.run(app, host=settings.WEB_HOST, port=settings.WEB_PORT)
 
 
+def _fleet_self(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> tuple[str, str, int] | None:
+    """``--self ADDR:PORT --self-id ID`` -> ``(id, address, port)``; both or
+    neither (argparse exits with code 2 otherwise)."""
+    if args.self_addr is None and args.self_id is None:
+        return None
+    if args.self_addr is None or not args.self_id:
+        parser.error("--self and --self-id must be given together")
+    from rfobserver.fleet.registry import parse_address
+
+    try:
+        host, port = parse_address(args.self_addr)
+    except ValueError:
+        parser.error(f"--self must be ADDR:PORT, not {args.self_addr!r}")
+    return str(args.self_id), host, port
+
+
 def _run_fleet(args: argparse.Namespace) -> None:
     from pathlib import Path
 
@@ -199,7 +228,9 @@ def _run_fleet(args: argparse.Namespace) -> None:
 
     from rfobserver.fleet.app import create_fleet_app
 
-    app = create_fleet_app(Path(args.state_dir).resolve(), mdns=not args.no_mdns)
+    app = create_fleet_app(
+        Path(args.state_dir).resolve(), mdns=not args.no_mdns, self_sensor=args.self_sensor
+    )
     uvicorn.run(app, host=args.host, port=args.port)
 
 

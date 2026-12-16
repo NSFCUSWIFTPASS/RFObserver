@@ -420,8 +420,9 @@ async def apply_config(request: Request, background_tasks: BackgroundTasks) -> d
     )
 
     if fast_path and retune_fn is not None:
+        requested_start = settings.FREQUENCY_START
         try:
-            result = await retune_fn(settings.FREQUENCY_START, timeout_sec=5.0)
+            result = await retune_fn(requested_start, timeout_sec=5.0)
         except TimeoutError as exc:
             # The tune is not cancelled: the radio still moves, so keep the target.
             _persist_settings(settings)
@@ -430,8 +431,13 @@ async def apply_config(request: Request, background_tasks: BackgroundTasks) -> d
                 detail="Retune did not complete within 5 s; see /api/health tuning",
             ) from exc
         if result.error:
-            object.__setattr__(settings, "FREQUENCY_START", old_start)
-            object.__setattr__(settings, "FREQUENCY_END", old_end)
+            # The receiver thread has already pointed settings at the frequency
+            # the radio is at. Revert only if they still name this request's
+            # frequency (no thread revert happened): with coalesced retunes, an
+            # unguarded revert to this request's old value would undo it.
+            if requested_start == settings.FREQUENCY_START:
+                object.__setattr__(settings, "FREQUENCY_START", old_start)
+                object.__setattr__(settings, "FREQUENCY_END", old_end)
             # The body's other edits stay applied in memory, so persist them too
             # (with the old frequency).
             if not replaying:

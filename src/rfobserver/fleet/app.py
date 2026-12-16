@@ -658,7 +658,9 @@ def create_fleet_app(
                 "retune": retune,
                 "elapsed_ms": elapsed,
             }
-            if ok and retune is None:
+            # Only a parsed reply without a retune block says it reconfigured;
+            # a garbled or non-JSON 200 says nothing either way.
+            if ok and isinstance(data, dict) and retune is None:
                 warnings.append(
                     f"{s.id}: retuned with a full reconfigure (sweeping or other settings changed)"
                 )

@@ -247,3 +247,122 @@ async def test_failed_retune_persists_other_edits(live_app: LiveApp) -> None:
     assert "40.8" in env
     assert "2450000000" not in env
     assert "RFOBS_FREQUENCY_START=915000000" in env
+
+
+def _apply(freq: int) -> dict[str, int]:
+    return {"frequency_start": freq, "frequency_end": freq}
+
+
+async def _until(cond: Any, timeout: float, what: str) -> None:
+    import asyncio
+
+    deadline = time.monotonic() + timeout
+    while not cond():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_coalesced_failed_retunes_end_at_the_radio_frequency(
+    live_app: LiveApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A (915 -> 941 MHz) and B (941 -> 960 MHz) are taken together and fail;
+    the old frequency is restored. Settings end at the radio's frequency, not
+    at A's old value that B's revert would write."""
+    import asyncio
+
+    client, processor, cfg = live_app
+    rx = processor._receiver
+    real_recv, real_start = rx.recv_chunk, rx.start_streaming
+    hold = threading.Event()
+    held = threading.Event()
+
+    def recv(buf: Any, *, stop: Any = None) -> int:
+        if not hold.is_set():
+            held.set()
+            hold.wait(5.0)
+        return real_recv(buf, stop=stop)
+
+    def flaky(freq: int) -> None:
+        if freq != 915_000_000:
+            raise RuntimeError("tune failed")
+        real_start(freq)
+
+    held.clear()
+    monkeypatch.setattr(rx, "recv_chunk", recv)
+    monkeypatch.setattr(rx, "start_streaming", flaky)
+    await _until(held.is_set, 5.0, "the receiver to hold")
+    a = asyncio.create_task(client.post("/config/apply", json=_apply(941_000_000)))
+    await _until(lambda: len(processor._tune_waiters) == 1, 5.0, "A's retune")
+    b = asyncio.create_task(client.post("/config/apply", json=_apply(960_000_000)))
+    await _until(lambda: len(processor._tune_waiters) == 2, 5.0, "B's retune")
+    hold.set()
+    ra, rb = await asyncio.wait_for(asyncio.gather(a, b), 10.0)
+
+    assert ra.status_code == 502, ra.text
+    assert rb.status_code == 502, rb.text
+    assert processor._tuned_hz == 915_000_000
+    assert processor._tuned_hz == cfg.FREQUENCY_START
+    assert processor._tuned_hz == cfg.FREQUENCY_END
+    env = Path(".env").read_text() if Path(".env").exists() else ""
+    assert "941000000" not in env and "960000000" not in env
+
+
+@pytest.mark.asyncio
+async def test_timeout_then_failure_ends_at_the_old_frequency(
+    live_app: LiveApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The route answers 504 and keeps the target; the tune then fails and
+    the old frequency is restored: settings and .env follow the radio."""
+    client, processor, cfg = live_app
+    rx = processor._receiver
+    real_stop, real_start = rx.stop_streaming, rx.start_streaming
+    real_retune = processor.retune
+
+    def slow_stop() -> None:
+        time.sleep(0.4)
+        real_stop()
+
+    def flaky(freq: int) -> None:
+        if freq == 941_000_000:
+            raise RuntimeError("tune failed")
+        real_start(freq)
+
+    async def short(freq_hz: int, timeout_sec: float = 5.0) -> Any:
+        return await real_retune(freq_hz, timeout_sec=0.1)
+
+    monkeypatch.setattr(rx, "stop_streaming", slow_stop)
+    monkeypatch.setattr(rx, "start_streaming", flaky)
+    monkeypatch.setattr(processor, "retune", short)
+    r = await client.post("/config/apply", json=_apply(941_000_000))
+    assert r.status_code == 504, r.text
+    assert "RFOBS_FREQUENCY_START=941000000" in Path(".env").read_text()
+
+    await _until(lambda: cfg.FREQUENCY_START == 915_000_000, 5.0, "the revert")
+    assert cfg.FREQUENCY_END == 915_000_000
+    assert processor._tuned_hz == 915_000_000
+    await _until(lambda: "941000000" not in Path(".env").read_text(), 5.0, "the .env revert")
+
+
+@pytest.mark.asyncio
+async def test_error_before_the_tune_answers_502(
+    live_app: LiveApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stop that raises before the tune answers 502 at once (not a 504
+    after 5 s), with the old frequency kept."""
+    client, processor, cfg = live_app
+
+    def wedged() -> None:
+        raise RuntimeError("usb wedged")
+
+    monkeypatch.setattr(processor._receiver, "stop_streaming", wedged)
+    t0 = time.monotonic()
+    r = await client.post("/config/apply", json=_apply(941_000_000))
+
+    assert time.monotonic() - t0 < 2.0
+    assert r.status_code == 502, r.text
+    assert "usb wedged" in r.json()["detail"]
+    assert cfg.FREQUENCY_START == 915_000_000
+    assert cfg.FREQUENCY_END == 915_000_000
+    assert not Path(".env").exists() or "941000000" not in Path(".env").read_text()

@@ -19,6 +19,7 @@ from rfobserver.capture.mock_receiver import MockReceiver
 from rfobserver.capture.receiver import ReceiverConfig
 from rfobserver.capture.tuning import RetuneResult
 from rfobserver.config import AppSettings
+from rfobserver.pipeline import streaming
 from rfobserver.pipeline.streaming import StreamingProcessor
 from rfobserver.storage.database import SensorDatabase
 from rfobserver.storage.local import LocalStorage
@@ -400,3 +401,190 @@ async def test_retune_timeout_raises_and_leaves_no_waiter(
     # The receiver still completes the tune (and resolves nothing it cannot).
     await _wait_for(lambda: proc._tuned_hz == F1, 5.0, "the late tune")
     await _wait_for_chunks(proc, 3)
+
+
+F2 = 960_000_000
+
+
+def _spy_persist(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[int]:
+    """Record each .env persist (its FREQUENCY_START) instead of writing one."""
+    from rfobserver.web.routes import config as config_routes
+
+    monkeypatch.chdir(tmp_path)
+    persisted: list[int] = []
+    monkeypatch.setattr(
+        config_routes, "_persist_settings", lambda s: persisted.append(int(s.FREQUENCY_START))
+    )
+    return persisted
+
+
+def _target(proc: StreamingProcessor, freq: int) -> None:
+    """As the route does before calling retune()."""
+    object.__setattr__(proc._settings, "FREQUENCY_START", freq)
+    object.__setattr__(proc._settings, "FREQUENCY_END", freq)
+
+
+async def test_retune_error_before_the_tune_answers_with_an_error(
+    live: StreamingProcessor, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A wedged stop raises before the tune: the waiter gets an error result
+    at once (not a timeout), and settings point back at the old frequency."""
+    proc = live
+    persisted = _spy_persist(monkeypatch, tmp_path)
+
+    def wedged() -> None:
+        raise RuntimeError("usb wedged")
+
+    monkeypatch.setattr(proc._receiver, "stop_streaming", wedged)
+    _target(proc, F1)
+    t0 = time.monotonic()
+    res = await asyncio.wait_for(proc.retune(F1, timeout_sec=3.0), 3.0)
+
+    assert time.monotonic() - t0 < 1.0
+    assert res.applied == "settings"
+    assert res.error == "usb wedged"
+    assert res.requested_hz == F1
+    assert res.center_freq_hz is None and res.stream_position is None
+    assert proc._settings.FREQUENCY_START == F0
+    assert proc._settings.FREQUENCY_END == F0
+    # The waiter got the result, so its route persists; the loop does not.
+    assert persisted == []
+
+
+async def test_retune_timeout_then_failure_reverts_settings(
+    live: StreamingProcessor, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The caller times out (its route keeps the target), then the tune fails
+    and the old frequency is restored: the loop points settings and .env back
+    at the frequency the radio is at."""
+    proc = live
+    persisted = _spy_persist(monkeypatch, tmp_path)
+    rx = proc._receiver
+    real_stop, real_start = rx.stop_streaming, rx.start_streaming
+
+    def slow_stop() -> None:
+        time.sleep(0.4)
+        real_stop()
+
+    def flaky(freq: int) -> None:
+        if freq == F1:
+            raise RuntimeError("cannot tune")
+        real_start(freq)
+
+    monkeypatch.setattr(rx, "stop_streaming", slow_stop)
+    monkeypatch.setattr(rx, "start_streaming", flaky)
+    _target(proc, F1)
+    with pytest.raises(TimeoutError):
+        await proc.retune(F1, timeout_sec=0.1)
+    await _wait_for(lambda: proc._settings.FREQUENCY_START == F0, 5.0, "the revert")
+
+    assert proc._settings.FREQUENCY_END == F0
+    assert proc._tuned_hz == F0
+    await _wait_for(lambda: persisted == [F0], 5.0, "the loop's persist")
+
+
+async def test_failed_hop_does_not_revert_a_newer_target(
+    live: StreamingProcessor, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Settings that name another frequency than the failed target (a later
+    request) are left alone."""
+    proc = live
+    persisted = _spy_persist(monkeypatch, tmp_path)
+    rx = proc._receiver
+    real_start = rx.start_streaming
+
+    def flaky(freq: int) -> None:
+        if freq == F1:
+            _target(proc, F2)  # a later request lands during the tune
+            raise RuntimeError("cannot tune")
+        real_start(freq)
+
+    monkeypatch.setattr(rx, "start_streaming", flaky)
+    _target(proc, F1)
+    res = await asyncio.wait_for(proc.retune(F1), 5.0)
+
+    assert res.error is not None
+    assert proc._settings.FREQUENCY_START == F2
+    assert persisted == []
+
+
+async def test_manual_recording_started_in_the_stall_ends(
+    live: StreamingProcessor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A manual start inside the retune stall snapshots the old centre; it is
+    ended at the boundary so no recording mixes tunings."""
+    proc = live
+    rx = proc._receiver
+    real_start = rx.start_streaming
+    started: list[str] = []
+
+    def start_then_tune(freq: int) -> None:
+        if freq == F1:
+            proc.start_recording()
+            started.append(proc._recording_state)
+        real_start(freq)
+
+    monkeypatch.setattr(rx, "start_streaming", start_then_tune)
+    res = await asyncio.wait_for(proc.retune(F1), 5.0)
+
+    assert res.applied == "radio" and res.error is None
+    assert started == ["recording"]
+    assert proc._recording_center_hz == F0
+    assert proc._recording_state != "recording"
+    assert proc._stop_reason == "retune"
+
+
+async def test_receiver_exit_resolves_waiters_when_the_stop_raises(
+    live: StreamingProcessor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stop_streaming that raises on exit still resolves pending retunes
+    and still signals the dispatch thread."""
+    proc = live
+    from concurrent.futures import Future
+
+    def wedged() -> None:
+        raise RuntimeError("usb wedged")
+
+    monkeypatch.setattr(proc._receiver, "stop_streaming", wedged)
+    fut: Future[RetuneResult] = Future()
+    with proc._tune_lock:
+        # Pending, but not yet seen by the loop (no generation bump).
+        proc._tune_waiters.append(fut)
+    signalled: list[str] = []
+    real_signal = streaming._signal_stop
+
+    def spy(q: Any) -> None:
+        if q is proc._chunk_queue:
+            signalled.append(threading.current_thread().name)
+        real_signal(q)
+
+    monkeypatch.setattr(streaming, "_signal_stop", spy)
+    proc.stop()
+    assert proc._recv_thread is not None
+    await asyncio.get_running_loop().run_in_executor(None, proc._recv_thread.join, 5.0)
+
+    assert not proc._recv_thread.is_alive()
+    assert fut.done() and fut.result().applied == "settings"
+    assert proc._recv_thread.name in signalled, "the receiver thread signals dispatch"
+
+
+async def test_retunes_total_counts_only_real_hops(
+    live: StreamingProcessor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    proc = live
+    rx = proc._receiver
+    real_start = rx.start_streaming
+
+    def flaky(freq: int) -> None:
+        if freq == F2:
+            raise RuntimeError("cannot tune")
+        real_start(freq)
+
+    monkeypatch.setattr(rx, "start_streaming", flaky)
+    await asyncio.wait_for(proc.retune(F0), 5.0)  # already there
+    assert proc.tuning_status()["retunes_total"] == 0
+    res = await asyncio.wait_for(proc.retune(F2), 5.0)  # fails, restored
+    assert res.error is not None
+    assert proc.tuning_status()["retunes_total"] == 0
+    await asyncio.wait_for(proc.retune(F1), 5.0)  # a real hop
+    assert proc.tuning_status()["retunes_total"] == 1

@@ -84,19 +84,23 @@ def test_recording_meta_uses_recording_center(
         lambda x: x.close() if asyncio.iscoroutine(x) else x,
     )
 
-    proc._tuned_hz = 915_000_000
+    # Not the construction value (915 MHz): a start that did not snapshot the
+    # centre would leave the construction value in place.
+    proc._tuned_hz = 941_000_000
     proc._pre_trigger_buf.write(np.ones(1000, dtype=np.int32))
     proc.start_recording()
     assert proc._recording_state == "recording"
     proc._check_trigger_and_record(np.ones(4096, dtype=np.int32), [], 1000)
+    # A retune and a settings change before the finalize: neither may leak in.
+    proc._tuned_hz = 960_000_000
     proc._settings.FREQUENCY_START = 2_450_000_000
     proc.stop_recording()
 
     metas = [p for p in proc._storage.manual_dir.glob("*.json") if not p.name.endswith(".psd.json")]
     assert len(metas) == 1
-    assert json.loads(metas[0].read_text())["center_freq_hz"] == 915_000_000
+    assert json.loads(metas[0].read_text())["center_freq_hz"] == 941_000_000
     assert len(db.iq_captures) == 1
-    assert db.iq_captures[0]["sdr_center_freq_hz"] == 915e6
+    assert db.iq_captures[0]["sdr_center_freq_hz"] == 941e6
 
 
 def _grid(proc: Any) -> Any:

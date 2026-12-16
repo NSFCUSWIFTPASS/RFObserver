@@ -1846,17 +1846,57 @@ class StreamingProcessor:
             "full_reconfigures_total": self._full_reconfigures_total,
         }
 
-    def _resolve_tune_waiters(self, waiters: list[Future[RetuneResult]], res: RetuneResult) -> None:
-        """Receiver thread: complete the retunes it took with one result."""
-        if res.applied == "radio":
-            self._retunes_total += 1
+    def _resolve_tune_waiters(self, waiters: list[Future[RetuneResult]], res: RetuneResult) -> int:
+        """Receiver thread: complete the retunes it took with one result.
+        Returns how many waiters took it (a waiter that timed out is
+        cancelled and does not)."""
         if res.applied != "settings":
             self._last_retune = res
             self._last_retune_utc = datetime.now(timezone.utc).isoformat()
+        delivered = 0
         for fut in waiters:
-            # A waiter that timed out has been cancelled.
             with contextlib.suppress(InvalidStateError):
                 fut.set_result(res)
+                delivered += 1
+        return delivered
+
+    def _revert_failed_tune(self, target: int, radio_hz: int | None) -> bool:
+        """Receiver thread: after a failed tune, point the settings back at the
+        frequency the radio is at, unless they no longer name ``target`` (a
+        later request changed them). Returns True when they were changed."""
+        s = self._settings
+        if radio_hz is None or int(s.FREQUENCY_START) != int(target):
+            return False
+        object.__setattr__(s, "FREQUENCY_START", int(radio_hz))
+        object.__setattr__(s, "FREQUENCY_END", int(radio_hz))
+        return True
+
+    def _finish_failed_tune(
+        self,
+        waiters: list[Future[RetuneResult]],
+        res: RetuneResult,
+        target: int,
+        radio_hz: int | None,
+    ) -> None:
+        """Receiver thread: revert the settings, then answer the waiters. The
+        revert comes first so any route that persists afterwards (its 502, or
+        its 504 after a late timeout) writes the reverted values. When no
+        waiter took the result, no route will persist the revert, so .env is
+        written here (never under replay: settings hold the capture's tuning)."""
+        reverted = self._revert_failed_tune(target, radio_hz)
+        delivered = self._resolve_tune_waiters(waiters, res)
+        if reverted and delivered == 0 and not self._replay_mode:
+            self._persist_reverted_settings()
+
+    def _persist_reverted_settings(self) -> None:
+        """Receiver thread: write .env with the route's helper (imported here:
+        the web layer imports the pipeline)."""
+        try:
+            from rfobserver.web.routes.config import _persist_settings
+
+            _persist_settings(self._settings)
+        except Exception:
+            logger.exception("Persisting the reverted frequency failed")
 
     def _tune_valid_from_utc(self, tune: TuneInfo | None) -> str | None:
         """Receiver thread: the LO-lock time as ISO-8601 UTC, on the capture
@@ -2195,10 +2235,44 @@ class StreamingProcessor:
 
         def _do_retune() -> None:
             """Retune the running stream: stop (drains), tune, LO lock, start.
-            Never re-opens the device or rebuilds the ring and buffers."""
-            nonlocal current_streaming_freq, retuned_freq
+            Never re-opens the device or rebuilds the ring and buffers.
+
+            The waiters taken here are always answered: anything raising
+            before they are (a wedged stop, say) answers them with an error
+            result and re-raises, so their routes revert and answer 502
+            instead of timing out into a 504 that keeps the target."""
             t0 = time.monotonic()
             target, waiters = _take_tune()
+            previous = current_streaming_freq
+            # What _retune_to has done so far, for the handler below.
+            state: dict[str, Any] = {"answered": False, "radio_hz": previous}
+            try:
+                _retune_to(target, waiters, t0, state)
+            except BaseException as exc:
+                if not state["answered"]:
+                    logger.exception("Retune to %d Hz failed before the tune", target)
+                    self._finish_failed_tune(
+                        waiters,
+                        RetuneResult(
+                            applied="settings",
+                            requested_hz=target,
+                            center_freq_hz=None,
+                            lo_locked=None,
+                            lo_lock_ms=None,
+                            stall_ms=None,
+                            valid_from_utc=None,
+                            stream_position=None,
+                            error=str(exc) or type(exc).__name__,
+                        ),
+                        target,
+                        state["radio_hz"],
+                    )
+                raise
+
+        def _retune_to(
+            target: int, waiters: list[Future[RetuneResult]], t0: float, state: dict[str, Any]
+        ) -> None:
+            nonlocal current_streaming_freq, retuned_freq
 
             def stall() -> float:
                 return (time.monotonic() - t0) * 1000.0
@@ -2207,6 +2281,7 @@ class StreamingProcessor:
             if previous == target:
                 # Already there: nothing spans a tuning change, nothing restarts.
                 retuned_freq = target
+                state["answered"] = True
                 self._resolve_tune_waiters(
                     waiters, self._tune_result("radio", target, stall(), tune_pos, tune_valid_from)
                 )
@@ -2220,6 +2295,7 @@ class StreamingProcessor:
                 # these retunes once its stream reaches LO lock.
                 with self._tune_lock:
                     self._tune_waiters[:0] = waiters
+                state["answered"] = True
                 return
             error: str | None = None
             try:
@@ -2236,13 +2312,11 @@ class StreamingProcessor:
                 except Exception:
                     logger.exception("Restoring the frequency failed; full reconfigure")
                     retuned_freq = None
-                    # The route reverts these on the error result; do it first so
-                    # the full reconfigure does not tune to the failed target.
-                    if previous is not None:
-                        object.__setattr__(self._settings, "FREQUENCY_START", int(previous))
-                        object.__setattr__(self._settings, "FREQUENCY_END", int(previous))
                     self._config_generation += 1
-                    self._resolve_tune_waiters(
+                    state["answered"] = True
+                    # Settings go back to the old frequency so the full
+                    # reconfigure does not tune to the failed target.
+                    self._finish_failed_tune(
                         waiters,
                         RetuneResult(
                             applied="reconfigure",
@@ -2255,8 +2329,11 @@ class StreamingProcessor:
                             stream_position=None,
                             error=error,
                         ),
+                        target,
+                        previous,
                     )
                     return
+            state["radio_hz"] = tuned
             stall_ms = stall()
             current_streaming_freq = tuned
             retuned_freq = tuned
@@ -2265,6 +2342,10 @@ class StreamingProcessor:
             # is the restart position.
             boundary = self._pre_trigger_buf.mark_boundary()
             _note_start()
+            # A manual start inside the stall snapshotted the old centre: end
+            # it here so no recording spans the tuning change.
+            if self._recording_state == "recording" and self._recording_center_hz != self._tuned_hz:
+                self._request_end_recording(wait=False, reason="retune")
             res = self._tune_result("radio", target, stall_ms, boundary, tune_valid_from, error)
             logger.info(
                 "Retuned to %d Hz in %.1f ms (lo_lock_ms=%s, position=%d)%s",
@@ -2274,7 +2355,12 @@ class StreamingProcessor:
                 boundary,
                 f"; error: {error}" if error else "",
             )
-            self._resolve_tune_waiters(waiters, res)
+            state["answered"] = True
+            if error is None:
+                self._retunes_total += 1
+                self._resolve_tune_waiters(waiters, res)
+            else:
+                self._finish_failed_tune(waiters, res, target, tuned)
 
         try:
             while self._running:
@@ -2478,9 +2564,14 @@ class StreamingProcessor:
         except Exception:
             logger.exception("Receiver loop crashed")
         finally:
-            if self._sched_engine is not None:
-                self._sched_engine.stop("stopped")
-            _ensure_stopped()
+            # A wedged USB link can make either stop raise; the waiters below
+            # must still be answered and the dispatch thread still signalled.
+            try:
+                if self._sched_engine is not None:
+                    self._sched_engine.stop("stopped")
+                _ensure_stopped()
+            except Exception:
+                logger.exception("Stopping the stream on exit failed")
             # Retunes still pending will never be tuned: only settings applied.
             with self._tune_lock:
                 left = self._tune_waiters + (reconf_waiters or [])

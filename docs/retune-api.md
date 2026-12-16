@@ -67,8 +67,8 @@ Errors:
 | Status | Meaning |
 |---|---|
 | 400 | The frequency is out of range for the radio. Nothing changed. |
-| 502 | The tune failed. The old frequency is restored; other edits in the body are saved. |
-| 504 | The retune did not complete within 5 s. The settings are kept and the radio still retunes. |
+| 502 | The tune failed, or the stream could not be stopped for it. The old frequency is restored; other edits in the body are saved. Settings and `.env` name the frequency the radio is at. |
+| 504 | The retune did not complete within 5 s. The settings are kept and the radio still retunes. If that tune then fails, the sensor points settings and `.env` back at the frequency the radio is at. |
 
 ## Several sensors: `POST /fleet/api/retune`
 
@@ -111,12 +111,15 @@ curl -s -X POST "$FLEET/fleet/api/retune" -H "Content-Type: application/json" \
 - Per sensor: `ok`, `status` (the sensor's HTTP status, 502 when unreachable),
   `detail` (the sensor's error, or `null`), `retune` (the sensor's block,
   `null` on failure), `elapsed_ms` (the fleet's round trip to that sensor).
-- A sensor that answers 200 without a `retune` block did a full reconfigure
-  (it was sweeping, or other settings changed). The fleet adds the warning
+- A sensor that answers 200 with a JSON body but no `retune` block did a
+  full reconfigure (it was sweeping, or other settings changed). The fleet
+  adds the warning
   `"<id>: retuned with a full reconfigure (sweeping or other settings changed)"`.
 - The status is 200 if any sensor succeeded, else 400 if any answered 4xx,
-  else 502. A malformed request (no sensors, an unknown sensor, a bad
-  frequency) is 400 with `detail`. `results` follow the request order.
+  else 502. A 502 can mean every sensor answered 504: their tunes are still in
+  progress, so check `/api/health` `tuning` on each before retrying. A
+  malformed request (no sensors, an unknown sensor, a bad frequency) is 400
+  with `detail`. `results` follow the request order.
 
 ## Timing
 

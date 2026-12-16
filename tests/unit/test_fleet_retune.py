@@ -35,6 +35,8 @@ class Sensors:
     def __init__(self) -> None:
         self.down: set[str] = set()
         self.no_block: set[str] = set()
+        # host -> (status, raw body) answered to /config/apply instead.
+        self.replies: dict[str, tuple[int, bytes]] = {}
         self.posted: list[tuple[str, str, dict[str, Any]]] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
@@ -45,6 +47,9 @@ class Sensors:
             return httpx.Response(200, json={"id": HOSTS[host]})
         if path == "/config/apply" and request.method == "POST":
             self.posted.append((HOSTS[host], path, json.loads(request.content)))
+            if host in self.replies:
+                status, raw = self.replies[host]
+                return httpx.Response(status, content=raw)
             out: dict[str, Any] = {"status": "ok", "changed": ["frequency_start"]}
             if host not in self.no_block:
                 out["retune"] = RETUNE
@@ -152,3 +157,72 @@ def test_retune_api_doc_lists_fields() -> None:
     ):
         assert word in text, word
     assert "—" not in text
+
+
+def _detail(msg: str) -> bytes:
+    return json.dumps({"detail": msg}).encode()
+
+
+def test_retune_all_rejected_is_400(fleet: Any) -> None:
+    client, sensors = fleet
+    for host in HOSTS:
+        sensors.replies[host] = (400, _detail("frequency_start is outside the range"))
+    r = client.post("/fleet/api/retune", json={"sensors": ["a", "b"], "frequency_start": 1})
+    assert r.status_code == 400
+    for res in r.json()["results"].values():
+        assert res["ok"] is False and res["status"] == 400
+        assert res["detail"] == "frequency_start is outside the range"
+
+
+def test_retune_all_failed_is_502(fleet: Any) -> None:
+    client, sensors = fleet
+    sensors.replies["10.0.0.1"] = (502, _detail("Retune failed: tune failed"))
+    sensors.down.add("10.0.0.2")
+    r = client.post("/fleet/api/retune", json={"sensors": ["a", "b"], "frequency_start": 941000000})
+    assert r.status_code == 502
+    res = r.json()["results"]
+    assert res["a"]["status"] == 502 and res["a"]["detail"] == "Retune failed: tune failed"
+    assert res["b"]["status"] == 502 and res["b"]["detail"].startswith("ConnectError")
+
+
+def test_retune_all_timed_out_is_502(fleet: Any) -> None:
+    """Every sensor answering 504 (the tune still in progress) is a fleet 502."""
+    client, sensors = fleet
+    for host in HOSTS:
+        sensors.replies[host] = (504, _detail("Retune did not complete within 5 s"))
+    r = client.post("/fleet/api/retune", json={"sensors": ["a", "b"], "frequency_start": 941000000})
+    assert r.status_code == 502
+    for res in r.json()["results"].values():
+        assert res["status"] == 504
+        assert res["detail"] == "Retune did not complete within 5 s"
+
+
+def test_retune_sensor_error_passes_through(fleet: Any) -> None:
+    client, sensors = fleet
+    sensors.replies["10.0.0.2"] = (502, _detail("Retune failed: PLL did not lock"))
+    r = client.post("/fleet/api/retune", json={"sensors": ["a", "b"], "frequency_start": 941000000})
+    assert r.status_code == 200
+    res = r.json()["results"]
+    assert res["a"]["ok"] is True
+    assert res["b"] == {
+        "ok": False,
+        "status": 502,
+        "detail": "Retune failed: PLL did not lock",
+        "retune": None,
+        "elapsed_ms": res["b"]["elapsed_ms"],
+    }
+
+
+def test_retune_non_json_body(fleet: Any) -> None:
+    """A 200 whose body does not parse is reported ok without a retune block
+    and without the full-reconfigure warning (nothing says it reconfigured);
+    a non-JSON error body reports the HTTP status."""
+    client, sensors = fleet
+    sensors.replies["10.0.0.1"] = (200, b"<html>proxy</html>")
+    sensors.replies["10.0.0.2"] = (502, b"Bad Gateway")
+    r = client.post("/fleet/api/retune", json={"sensors": ["a", "b"], "frequency_start": 941000000})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["results"]["a"]["ok"] is True and body["results"]["a"]["retune"] is None
+    assert body["results"]["b"]["detail"] == "HTTP 502"
+    assert body["warnings"] == []

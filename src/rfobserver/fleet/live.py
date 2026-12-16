@@ -346,6 +346,8 @@ class LiveHub:
                     "label": self.sensors.display_label(s),
                     "colour": s.colour,
                     "base_url": s.base_url,
+                    # The master's own sensor: the page links to it on its own host.
+                    "self_port": s.port if s.source == "self" else None,
                     "center_freq_hz": ident.get("center_freq_hz"),
                     "sample_rate_hz": ident.get("sample_rate_hz"),
                     "latitude": ident.get("latitude"),

@@ -34,6 +34,13 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Process exit codes, each distinct so the journal says why the sensor exited.
+# The pipeline watchdog exits with 90 when a restart misses its deadline
+# (utils/watchdog.py); 91 is the supervisor giving up after repeated crashes
+# (make_give_up_handler); 75 is POST /api/restart asking for a clean restart,
+# so systemd (Restart=on-failure) starts the sensor again with the persisted
+# settings, for example a FLEET_* change.
+RESTART_EXIT_CODE = 75
 _GIVE_UP_EXIT_CODE = 91
 _GIVE_UP_EXIT_DELAY_SEC = 5.0
 _STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
@@ -141,8 +148,48 @@ def _build_web_server(config: uvicorn.Config) -> uvicorn.Server:
     return _AppSignalsServer(config)
 
 
-async def run(settings: AppSettings) -> None:
-    """Start the full sensor pipeline."""
+def _apply_fleet_ports(settings: AppSettings) -> str | None:
+    """Apply the fleet port rule before the web server starts.
+
+    With the fleet on and both pages on port 80, the sensor page moves to
+    8080, and that is persisted to ``.env`` so the next start agrees. Returns
+    the reason the fleet will not start when the ports clash otherwise, else
+    None (also when the fleet is off, which changes nothing).
+    """
+    if not settings.FLEET_ENABLED:
+        return None
+    from rfobserver.pipeline.fleet_child import fleet_ports
+    from rfobserver.web.routes.config import _persist_settings
+
+    web_port, refusal = fleet_ports(settings.WEB_PORT, settings.FLEET_PORT)
+    if refusal is not None:
+        logger.warning("Fleet not started: %s", refusal)
+    elif web_port != settings.WEB_PORT:
+        logger.info(
+            "Fleet takes port %d: the sensor page moves from %d to %d",
+            settings.FLEET_PORT,
+            settings.WEB_PORT,
+            web_port,
+        )
+        settings.WEB_PORT = web_port
+        _persist_settings(settings)
+    return refusal
+
+
+async def _guard_fleet(child: Any) -> None:
+    """Run the fleet supervisor; an error is logged, never raised into run()."""
+    try:
+        await child.run()
+    except Exception:
+        logger.exception("Fleet supervisor ended with an error; the sensor keeps running")
+
+
+async def run(settings: AppSettings) -> int:
+    """Start the full sensor pipeline.
+
+    Returns the process exit code: 0 after a stop signal, RESTART_EXIT_CODE
+    after POST /api/restart.
+    """
     from rfobserver.capture.mock_receiver import MockReceiver
     from rfobserver.capture.receiver import ReceiverConfig
     from rfobserver.pipeline.beacon import ProgressBeacon
@@ -152,6 +199,9 @@ async def run(settings: AppSettings) -> None:
     from rfobserver.storage.local import LocalStorage
 
     logger.info("RFObserver pipeline starting (hostname=%s)", settings.HOSTNAME)
+
+    # Before anything reads WEB_PORT: the sensor page may move aside for the fleet.
+    fleet_refusal = _apply_fleet_ports(settings)
 
     beacon = ProgressBeacon()
 
@@ -366,6 +416,33 @@ async def run(settings: AppSettings) -> None:
     stop = asyncio.Event()
     remove_stop_signals = install_stop_signals(asyncio.get_running_loop(), stop)
 
+    restart_requested = False
+
+    def request_restart() -> None:
+        """POST /api/restart: stop as for a signal, then exit RESTART_EXIT_CODE."""
+        nonlocal restart_requested
+        restart_requested = True
+        stop.set()
+
+    # The fleet master: the fleet runs as a child process (pipeline/fleet_child.py),
+    # never in this process. Built here, on the event loop's thread, because
+    # PR_SET_PDEATHSIG is tied to the thread that forks the child.
+    fleet_child: Any = None
+    fleet_status: Callable[[], dict[str, Any]] | None = None
+    if settings.FLEET_ENABLED:
+        from rfobserver.pipeline.fleet_child import FleetChild, fleet_argv
+
+        if fleet_refusal is not None:
+            refused = FleetChild.refused(fleet_refusal)
+
+            def _refused_status() -> dict[str, Any]:
+                return refused
+
+            fleet_status = _refused_status
+        else:
+            fleet_child = FleetChild(fleet_argv(settings, settings.WEB_PORT))
+            fleet_status = fleet_child.status
+
     web_task: asyncio.Task[None] | None = None
     workers: list[asyncio.Task[Any]] = []
     if zms_monitor is not None:
@@ -384,6 +461,10 @@ async def run(settings: AppSettings) -> None:
                 rfdb_writer=rfdb_writer,
                 local_storage=local_storage,
                 schedules=schedules,
+                fleet_status=fleet_status,
+                fleet_port=settings.FLEET_PORT,
+                fleet_link=fleet_child is not None,
+                request_restart=request_restart,
             )
         )
         workers.append(web_task)
@@ -428,6 +509,8 @@ async def run(settings: AppSettings) -> None:
     workers.append(asyncio.create_task(_collection_loop(collection, db)))
     if rfdb_writer is not None:
         workers.append(asyncio.create_task(rfdb_writer.run()))
+    if fleet_child is not None:
+        workers.append(asyncio.create_task(_guard_fleet(fleet_child)))
     # Serve until a stop signal. The supervisor owns the processor task
     # independently of these, so a Standby or headless run waits here too.
     stop_task = asyncio.create_task(stop.wait())
@@ -452,6 +535,13 @@ async def run(settings: AppSettings) -> None:
         try:
             if watchdog is not None:
                 watchdog.stop()
+            # The fleet child first, while its run() task is still alive: that
+            # task may be in a backoff sleep, which the cancel below ends.
+            if fleet_child is not None:
+                try:
+                    await fleet_child.stop()
+                except Exception:
+                    logger.exception("Shutdown: stopping the fleet child failed; continuing")
             await _stop_workers(stop, stop_task, web_task, workers)
             # Each step is isolated so one failure cannot skip the DB close.
             try:
@@ -481,6 +571,10 @@ async def run(settings: AppSettings) -> None:
                 logger.info("Shutdown complete")
             finally:
                 remove_stop_signals()
+    if restart_requested:
+        logger.info("Exiting with %d for the requested restart", RESTART_EXIT_CODE)
+        return RESTART_EXIT_CODE
+    return 0
 
 
 async def _stop_workers(
@@ -969,13 +1063,20 @@ async def _run_web_server(
     rfdb_writer: Any = None,
     local_storage: Any = None,
     schedules: Any = None,
+    fleet_status: Callable[[], dict[str, Any]] | None = None,
+    fleet_port: int | None = None,
+    fleet_link: bool = False,
+    request_restart: Callable[[], None] | None = None,
 ) -> None:
     """Run the FastAPI web server as an async task."""
     import uvicorn
 
-    from rfobserver.web.app import create_app
+    from rfobserver.web.app import create_app, enable_fleet
 
     app = create_app(settings)
+    if fleet_status is not None and fleet_port is not None:
+        enable_fleet(app, port=fleet_port, status=fleet_status, link=fleet_link)
+    app.state.request_restart = request_restart
     app.state.supervisor = supervisor
     app.state.beacon = beacon
     app.state.database = database

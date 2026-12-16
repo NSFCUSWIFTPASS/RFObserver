@@ -23,6 +23,14 @@
             <a href="/captures/" class="nav-link">Captures</a>
             <a href="/config/" class="nav-link">Config</a>
             <a href="/detections" class="nav-link">Detections</a>
+            {% if fleet_port %}
+            {# The fleet master: link to the fleet on the host the browser used. #}
+            <a class="nav-link" id="nav-fleet" data-fleet-port="{{ fleet_port }}">Fleet</a>
+            <script>
+                (function () { var a = document.getElementById("nav-fleet"), port = Number(a.dataset.fleetPort);
+                    a.href = location.protocol + "//" + location.hostname + (port == 80 ? "" : ":" + port) + "/"; })();
+            </script>
+            {% endif %}
             {% endblock %}
         </div>
         {% block nav_extra %}{% endblock %}

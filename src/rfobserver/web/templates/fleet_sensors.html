@@ -131,7 +131,8 @@
         const meta = [
             esc(s.id),
             '<a href="' + esc(s.base_url) + '/" target="_blank" rel="noopener">' + esc(addr) + "</a>",
-            s.source === "mdns" ? "Found on mDNS" : "Added by address",
+            s.source === "self" ? "This master's own sensor"
+                : s.source === "mdns" ? "Found on mDNS" : "Added by address",
             s.version ? "v" + esc(s.version) : "",
         ].filter(Boolean).join('<span class="fleet-dot-sep"></span>');
         return '<div class="fleet-row' + (s.enabled ? "" : " hidden-sensor") + '" data-id="' + esc(s.id) + '">'
@@ -146,7 +147,8 @@
             + '<label class="toggle-label fleet-row-shown" title="Show this sensor on the Dashboard and Live pages">'
             + '<input type="checkbox" class="fleet-enabled"' + (s.enabled ? " checked" : "") + ">"
             + '<span class="toggle-text">Shown</span></label>'
-            + '<button type="button" class="btn-preset fleet-remove">Remove</button>'
+            // The master's own sensor is always listed: no Remove.
+            + (s.source === "self" ? "" : '<button type="button" class="btn-preset fleet-remove">Remove</button>')
             + '<div class="fleet-row-features">' + features(s) + "</div>"
             + "</div>";
     }
@@ -191,7 +193,20 @@
     list.addEventListener("click", async function (e) {
         if (!e.target.classList.contains("fleet-remove")) return;
         const r = e.target.closest(".fleet-row");
-        await fetch("/fleet/api/sensors/" + encodeURIComponent(r.dataset.id), { method: "DELETE" });
+        const msg = document.getElementById("fleet-add-status");
+        try {
+            const resp = await fetch("/fleet/api/sensors/" + encodeURIComponent(r.dataset.id), { method: "DELETE" });
+            if (!resp.ok) {
+                const body = await resp.json().catch(function () { return {}; });
+                msg.className = "fleet-add-status error";
+                msg.textContent = body.detail || "Could not remove " + r.dataset.id;
+                return;
+            }
+        } catch (_) {
+            msg.className = "fleet-add-status error";
+            msg.textContent = "Could not remove " + r.dataset.id;
+            return;
+        }
         load();
     });
 

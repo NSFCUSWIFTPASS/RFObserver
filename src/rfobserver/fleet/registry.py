@@ -36,8 +36,10 @@ class Sensor:
     label: str = ""
     slot: int = 0
     enabled: bool = True
-    # How it got here: "mdns" or "manual". A manual entry is kept even when
-    # mDNS also sees it, so removing it from mDNS does not drop it.
+    # How it got here: "mdns", "manual" or "self". A manual entry is kept even
+    # when mDNS also sees it, so removing it from mDNS does not drop it. "self"
+    # is the fleet master's own sensor: pinned to the address the master gave
+    # it, never moved by mDNS or a manual add, and never removed.
     source: str = "manual"
     # Other addresses mDNS advertised for it (tried if the main one fails).
     alt_addresses: list[str] = field(default_factory=list)
@@ -142,7 +144,7 @@ class Registry:
                 s = Sensor(sensor_id, address, port, slot=self._next_slot_locked(), source=source)
                 self._sensors[sensor_id] = s
                 logger.info("Fleet: added %s at %s:%d (%s)", sensor_id, address, port, source)
-            else:
+            elif s.source != "self":
                 s.address, s.port = address, port
                 if source == "manual":
                     s.source = "manual"
@@ -179,6 +181,8 @@ class Registry:
                 )
                 self._sensors[sensor_id] = s
                 logger.info("Fleet: found %s on mDNS at %s:%d", sensor_id, addresses[0], port)
+            elif s.source == "self":
+                return s  # pinned; its LAN addresses are never tried instead
             elif s.source == "mdns":
                 s.address, s.port = addresses[0], port
             s.alt_addresses = [a for a in addresses if a != s.address]
@@ -199,9 +203,64 @@ class Registry:
             self._save_locked()
             return s
 
-    def remove(self, sensor_id: str) -> bool:
+    def set_self(self, sensor_id: str, address: str, port: int) -> Sensor:
+        """Pin the master's own sensor. An entry with this id (from an older
+        state dir, found on mDNS or added by hand) keeps its slot and colour;
+        any other ``self`` entry becomes ``manual``, except one at the same
+        address and port (the master's hostname changed): that one is the
+        same sensor, so it is dropped and a new id takes over its slot."""
         with self._lock:
-            if self._sensors.pop(sensor_id, None) is None:
+            inherited_slot: int | None = None
+            for other in list(self._sensors.values()):
+                if other.source != "self" or other.id == sensor_id:
+                    continue
+                if (other.address, other.port) == (address, port):
+                    del self._sensors[other.id]
+                    inherited_slot = other.slot
+                    logger.info(
+                        "Fleet: %s (at %s:%d) is this master's own sensor under its old"
+                        " name; replaced by %s",
+                        other.id,
+                        other.address,
+                        other.port,
+                        sensor_id,
+                    )
+                    continue
+                other.source = "manual"
+                logger.info(
+                    "Fleet: %s (at %s:%d) is no longer this master's own sensor; demoted to manual",
+                    other.id,
+                    other.address,
+                    other.port,
+                )
+            s = self._sensors.get(sensor_id)
+            if s is None:
+                slot = inherited_slot if inherited_slot is not None else self._next_slot_locked()
+                s = Sensor(sensor_id, address, port, slot=slot)
+                self._sensors[sensor_id] = s
+            s.address, s.port, s.source, s.alt_addresses = address, port, "self", []
+            self._save_locked()
+            logger.info("Fleet: %s is this master's own sensor, at %s:%d", sensor_id, address, port)
+            return s
+
+    def clear_self(self) -> None:
+        """Make every ``self`` entry ``manual`` (keeping its slot), for a fleet
+        started without its own sensor."""
+        with self._lock:
+            pinned = [s for s in self._sensors.values() if s.source == "self"]
+            if not pinned:
+                return
+            for s in pinned:
+                s.source = "manual"
+            self._save_locked()
+
+    def remove(self, sensor_id: str) -> bool:
+        """Drop a sensor. False when there is none, or when it is ``self``
+        (``get`` tells the two apart)."""
+        with self._lock:
+            s = self._sensors.get(sensor_id)
+            if s is None or s.source == "self":
                 return False
+            del self._sensors[sensor_id]
             self._save_locked()
             return True

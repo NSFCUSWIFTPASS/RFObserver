@@ -9,6 +9,7 @@ import io
 import json
 import logging
 import math
+import os
 import re
 import struct
 from collections import OrderedDict
@@ -239,6 +240,88 @@ async def sensor_state(request: Request) -> dict[str, Any]:
         "active": bool(request.app.state.settings.SENSOR_ACTIVE),
         "available": False,
         "replay": None,
+    }
+
+
+def _page_url(request: Request, port: int) -> str:
+    """The URL of the page on ``port`` at the host this request was sent to."""
+    host = request.url.hostname or "localhost"
+    if ":" in host:  # IPv6
+        host = f"[{host}]"
+    return f"{request.url.scheme}://{host}{'' if port == 80 else f':{port}'}/"
+
+
+_PROC_CGROUP = Path("/proc/self/cgroup")
+
+
+def _under_systemd_service() -> bool:
+    """True when systemd runs this process as a service, so it restarts it.
+
+    ``INVOCATION_ID`` alone is inherited by anything started from a service
+    (a shell in a unit, ``systemd-run --scope``), so where /proc exists the
+    last line of ``/proc/self/cgroup`` must also end in ``.service``.
+    """
+    if "INVOCATION_ID" not in os.environ:
+        return False
+    try:
+        lines = _PROC_CGROUP.read_text().strip().splitlines()
+    except FileNotFoundError:
+        return True  # no /proc (not Linux): INVOCATION_ID is all there is
+    except OSError:
+        return False
+    return bool(lines) and lines[-1].rstrip().endswith(".service")
+
+
+@router.post("/restart", status_code=202)
+async def restart(request: Request) -> dict[str, Any]:
+    """Stop the pipeline cleanly and exit with RESTART_EXIT_CODE so systemd
+    starts it again, picking up the FLEET_* settings.
+
+    409 with the reason when not under systemd (nothing would restart it),
+    while a replay is active, while a recording is in progress or while the
+    trigger is armed (the arm is held in memory and a restart would lose it). The answer
+    carries where to go once it is back: the fleet page when the fleet is on,
+    and the sensor page at the port the restart will use (it moves from 80 to
+    8080 when the fleet takes 80).
+    """
+    if not _under_systemd_service():
+        raise HTTPException(status_code=409, detail="not running under systemd; restart it by hand")
+    state = request.app.state
+    supervisor = getattr(state, "supervisor", None)
+    if supervisor is not None and getattr(supervisor, "replay_status", lambda: None)() is not None:
+        raise HTTPException(status_code=409, detail="a replay is active; stop it before restarting")
+    proc = _get_processor(request)
+    recording = (
+        _rec_status(proc).get("state")
+        if proc is not None and hasattr(proc, "recording_status")
+        else None
+    )
+    if recording in ("recording", "finalizing"):
+        raise HTTPException(
+            status_code=409, detail="a recording is in progress; stop it before restarting"
+        )
+    # An armed trigger is not refused: it is saved to .env (TRIGGER_CONTINUOUS)
+    # and re-armed at start, so a restart loses nothing.
+    request_restart = getattr(state, "request_restart", None)
+    if request_restart is None:
+        raise HTTPException(
+            status_code=409, detail="no pipeline to restart (web-only mode); restart it by hand"
+        )
+
+    from rfobserver.pipeline.fleet_child import fleet_ports
+
+    settings = state.settings
+    web_port = settings.WEB_PORT
+    fleet_url: str | None = None
+    if settings.FLEET_ENABLED:
+        web_port, refusal = fleet_ports(settings.WEB_PORT, settings.FLEET_PORT)
+        if refusal is None:
+            fleet_url = _page_url(request, settings.FLEET_PORT)
+    request_restart()
+    return {
+        "restarting": True,
+        "fleet_url": fleet_url,
+        "sensor_url": _page_url(request, web_port),
     }
 
 

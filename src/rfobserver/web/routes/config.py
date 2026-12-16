@@ -87,8 +87,10 @@ def _persist_settings(settings: Any) -> None:
             if val == default_val:
                 continue
 
-            # Handle SecretStr
-            if isinstance(val, SecretStr):
+            # Handle SecretStr; booleans as "true"/"false", as the docs write them
+            if isinstance(val, bool):
+                val = "true" if val else "false"
+            elif isinstance(val, SecretStr):
                 val = val.get_secret_value()
             elif val is None:
                 continue
@@ -222,6 +224,12 @@ async def apply_config(request: Request, background_tasks: BackgroundTasks) -> d
         "zms_annotation_queue_max": ("ZMS_ANNOTATION_QUEUE_MAX", int),
         "zms_annotation_decoders": ("ZMS_ANNOTATION_DECODERS", str),
         "zms_annotation_metric_id": ("ZMS_ANNOTATION_METRIC_ID", lambda raw: str(raw).strip()),
+        # Fleet master: persisted and kept in memory (POST /api/restart builds
+        # its URLs from them), but the running fleet only changes at the next
+        # start, so none of these is a pipeline field.
+        "fleet_enabled": ("FLEET_ENABLED", _to_bool),
+        "fleet_port": ("FLEET_PORT", int),
+        "fleet_mdns": ("FLEET_MDNS", _to_bool),
     }
 
     # Tokens are SecretStr and use a "(unchanged)" placeholder in the UI;
@@ -287,6 +295,26 @@ async def apply_config(request: Request, background_tasks: BackgroundTasks) -> d
                     f"({_fmt_hz(lo)}-{_fmt_hz(hi)} Hz)",
                 )
 
+    # Refuse a fleet port the next start would refuse (it clashes with the
+    # sensor page), before anything is mutated or persisted.
+    if "fleet_enabled" in body or "fleet_port" in body:
+        try:
+            fleet_on = (
+                _to_bool(body["fleet_enabled"])
+                if "fleet_enabled" in body
+                else bool(settings.FLEET_ENABLED)
+            )
+            fleet_port = int(body["fleet_port"]) if "fleet_port" in body else settings.FLEET_PORT
+        except (ValueError, TypeError):
+            fleet_on = False  # the main loop raises the per-field "invalid value" error
+            fleet_port = settings.FLEET_PORT
+        if fleet_on:
+            from rfobserver.pipeline.fleet_child import fleet_ports
+
+            _, refusal = fleet_ports(settings.WEB_PORT, fleet_port)
+            if refusal is not None:
+                raise HTTPException(status_code=400, detail=refusal)
+
     old_start = settings.FREQUENCY_START
     old_end = settings.FREQUENCY_END
     old_step = settings.FREQUENCY_STEP
@@ -349,6 +377,10 @@ async def apply_config(request: Request, background_tasks: BackgroundTasks) -> d
                     detail=f"num_fft_bins must be one of {sorted(valid_bins)}",
                 )
 
+        # Set with object.__setattr__ below, which skips the Field bounds.
+        if attr == "FLEET_PORT" and not (isinstance(new_val, int) and 1 <= new_val <= 65535):
+            raise HTTPException(status_code=400, detail="fleet_port must be between 1 and 65535")
+
         if attr.startswith("PRIORITY_") and isinstance(new_val, float):
             if attr == "PRIORITY_SHARE" and not 0.0 <= new_val <= 1.0:
                 raise HTTPException(
@@ -406,6 +438,8 @@ async def apply_config(request: Request, background_tasks: BackgroundTasks) -> d
         "BURST_THRESHOLD_HIGH_DB",
         "BURST_THRESHOLD_LOW_RATIO",
     }
+    # The fleet child is started with these, so they take effect at the next start.
+    restart_needed = any(attr.startswith("FLEET_") for attr in changed)
     zone = getattr(request.app.state, "collection_zone", None)
     if zone is not None and {"LATITUDE", "LONGITUDE"} & set(changed):
         zone.refresh(settings)
@@ -448,7 +482,10 @@ async def apply_config(request: Request, background_tasks: BackgroundTasks) -> d
         # Written after the reply: the radio is already tuned, and .env takes ~17 ms.
         background_tasks.add_task(_persist_settings, settings)
         logger.info("Config applied (retune): %s", changed)
-        return {"status": "ok", "changed": changed, "retune": result.to_dict()}
+        fast: dict[str, Any] = {"status": "ok", "changed": changed, "retune": result.to_dict()}
+        if restart_needed:
+            fast["restart_needed"] = True
+        return fast
 
     if pipeline_changed and processor is not None:
         reconfigure = getattr(processor, "reconfigure", None)
@@ -468,4 +505,6 @@ async def apply_config(request: Request, background_tasks: BackgroundTasks) -> d
     out: dict[str, Any] = {"status": "ok", "changed": changed}
     if processor is None and freq_only:
         out["retune"] = {"applied": "settings"}
+    if restart_needed:
+        out["restart_needed"] = True
     return out

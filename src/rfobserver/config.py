@@ -186,6 +186,19 @@ class AppSettings(BaseSettings):
     # fleet server on the same subnet finds it. Needs the web UI (WEB_PORT > 0).
     MDNS_ENABLED: bool = True
 
+    # Fleet master. When FLEET_ENABLED, the sensor also starts the fleet
+    # server as a separate child process (own session, restarted on exit) on
+    # FLEET_PORT, so one box is both a sensor and the fleet front page. The
+    # fleet state (its discovered sensors) lives under FLEET_STATE_DIR, and
+    # FLEET_MDNS controls whether it discovers sensors over mDNS. Port rule:
+    # the fleet takes FLEET_PORT; if the sensor page is on the same port 80,
+    # the sensor page moves to 8080. Any other clash is refused (fleet stays
+    # off, sensor unaffected).
+    FLEET_ENABLED: bool = False
+    FLEET_PORT: int = Field(default=80, ge=1, le=65535)
+    FLEET_STATE_DIR: str = "fleet"
+    FLEET_MDNS: bool = True
+
     # Display (UI only — never applied to published or stored data)
     #
     # CAL_OFFSET_DB: added to raw dBFS/Hz values in the dashboard so the

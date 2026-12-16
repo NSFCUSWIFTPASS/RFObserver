@@ -50,6 +50,42 @@ rfobserver web
 > Or invoke it without touching `PATH`, via the full path
 > (`~/.local/bin/rfobserver config`) or as a module (`python3 -m rfobserver config`).
 
+## Fleet master
+
+One sensor can also serve the fleet page, which shows every sensor on the
+network (found over mDNS, or added by hand) side by side. To make a sensor the
+fleet master, turn on **Fleet > Enabled** on its Config page, Apply, and press
+**Restart Now**, or set it in its `.env` and restart the service:
+
+```bash
+RFOBS_FLEET_ENABLED=true     # default false
+RFOBS_FLEET_PORT=80          # port of the fleet page (default 80)
+RFOBS_FLEET_STATE_DIR=fleet  # the fleet's sensor list, relative to the working directory
+RFOBS_FLEET_MDNS=true        # find sensors over mDNS (default true)
+```
+
+The fleet runs as a child process of the sensor, restarted if it exits, so a
+fleet failure never stops capture. Port rule: when the fleet and the sensor
+page both want port 80, the sensor page moves to 8080, so the fleet is
+`http://<host>/` and the master's own sensor page is `http://<host>:8080/`.
+Any other clash leaves the fleet off (health shows why) and the sensor as it
+was. Fleet settings take effect at the next start: Restart Now works when
+RFObserver runs under systemd (`deploy/rfobserver.service`); otherwise restart
+it by hand. `/api/health` reports the fleet under `fleet`.
+
+Before turning on a master:
+
+- Turning the fleet off later leaves the sensor page on 8080. Set
+  `RFOBS_WEB_PORT=80` in `.env` to move it back.
+- Other fleets that list the master as a manual entry on port 80 must be
+  changed to port 8080, or they will show the master's fleet page instead.
+- The first start with the fleet on moves the sensor page and rewrites `.env`
+  with the settings it holds; comments in `.env` are not kept.
+- The fleet shares the service's memory limit (`MemoryMax` in
+  `deploy/rfobserver.service`) with the sensor.
+
+To run a fleet page on its own, without a sensor, use `rfobserver fleet`.
+
 ## Documentation
 
 - [Downloading captures](docs/downloading-captures.md): Download captures as raw files or SigMF, scripted and resumable.

@@ -511,6 +511,85 @@ class TestConfigApply:
         assert 'name="psd_backend"' in html
         assert 'value="cuda"' in html
 
+    def test_apply_fleet_settings_needs_restart_and_no_reconfigure(
+        self, client_with_processor, monkeypatch, tmp_path
+    ):
+        monkeypatch.chdir(tmp_path)  # the apply writes .env in the working directory
+        client, settings, processor = client_with_processor
+        resp = client.post(
+            "/config/apply",
+            json={"fleet_enabled": True, "fleet_port": "8081", "fleet_mdns": False},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["restart_needed"] is True
+        assert set(body["changed"]) == {"FLEET_ENABLED", "FLEET_PORT", "FLEET_MDNS"}
+        # In memory too: /api/restart builds its URLs from these.
+        assert settings.FLEET_ENABLED is True
+        assert settings.FLEET_PORT == 8081
+        assert settings.FLEET_MDNS is False
+        processor.reconfigure.assert_not_called()
+        env = (tmp_path / ".env").read_text().splitlines()
+        assert "RFOBS_FLEET_ENABLED=true" in env
+        assert "RFOBS_FLEET_PORT=8081" in env
+
+    def test_apply_without_fleet_change_has_no_restart_needed(
+        self, client_with_processor, monkeypatch, tmp_path
+    ):
+        monkeypatch.chdir(tmp_path)
+        client, settings, _ = client_with_processor
+        resp = client.post(
+            "/config/apply",
+            json={"gain": "50", "fleet_enabled": False, "fleet_port": str(settings.FLEET_PORT)},
+        )
+        assert resp.status_code == 200
+        assert "restart_needed" not in resp.json()
+
+    def test_apply_fleet_port_out_of_range_is_rejected(
+        self, client_with_processor, monkeypatch, tmp_path
+    ):
+        monkeypatch.chdir(tmp_path)
+        client, settings, _ = client_with_processor
+        for bad in ("0", "70000", "abc"):
+            resp = client.post("/config/apply", json={"fleet_port": bad})
+            assert resp.status_code == 400, bad
+        assert settings.FLEET_PORT == 80
+        assert not (tmp_path / ".env").exists()
+
+    def test_apply_fleet_port_clashing_with_the_sensor_page_is_rejected(
+        self, client_with_processor, monkeypatch, tmp_path
+    ):
+        monkeypatch.chdir(tmp_path)
+        client, settings, _ = client_with_processor
+        settings.WEB_PORT = 8080
+        resp = client.post("/config/apply", json={"fleet_enabled": True, "fleet_port": "8080"})
+        assert resp.status_code == 400
+        assert "same as the sensor web port 8080" in resp.json()["detail"]
+        assert (settings.FLEET_ENABLED, settings.FLEET_PORT) == (False, 80)
+        assert not (tmp_path / ".env").exists()
+
+        # Turning it on with only the port already stored clashes too.
+        settings.FLEET_PORT = 8080
+        resp = client.post("/config/apply", json={"fleet_enabled": True})
+        assert resp.status_code == 400
+        assert settings.FLEET_ENABLED is False
+
+        # Off, the port is just stored; on 80 the sensor page moves aside.
+        resp = client.post("/config/apply", json={"fleet_enabled": False, "fleet_port": "8080"})
+        assert resp.status_code == 200
+        settings.WEB_PORT = 80
+        resp = client.post("/config/apply", json={"fleet_enabled": True, "fleet_port": "80"})
+        assert resp.status_code == 200
+
+    def test_config_page_has_the_fleet_group(self, client_with_processor):
+        client, _, _ = client_with_processor
+        html = client.get("/config").text
+        assert 'name="fleet_enabled"' in html
+        assert 'name="fleet_port"' in html
+        assert 'id="fleet-state"' in html
+        assert 'id="fleet-restart-btn"' in html
+        assert "/api/restart" in html
+
     def test_apply_bandwidth_triggers_reconfigure(self, client_with_processor):
         client, settings, processor = client_with_processor
         resp = client.post("/config/apply", json={"bandwidth": "28000000"})

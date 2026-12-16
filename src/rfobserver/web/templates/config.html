@@ -589,6 +589,41 @@
     </div>
 </div>
 
+<div class="card" style="margin-bottom: 16px;" id="fleet-card"
+     data-enabled="{{ 'true' if settings.FLEET_ENABLED else 'false' }}" data-port="{{ settings.FLEET_PORT }}">
+    <div class="card-header">Fleet</div>
+    <div class="card-body">
+        <div class="config-form">
+            <div class="form-row" style="align-items: flex-start;">
+                <div class="form-group">
+                    <label class="toggle-label" title="Also serve the fleet page from this sensor">
+                        <input type="checkbox" id="fleet-enabled" name="fleet_enabled" {% if settings.FLEET_ENABLED %}checked{% endif %}>
+                        <span class="toggle-text">Enabled</span>
+                    </label>
+                    <span style="font-size: 10px; opacity: 0.6; margin-top: 2px; display: block;">Make this sensor the fleet master: it also serves the fleet page, which lists this sensor and the ones it finds on the network. When the fleet and this page both want port 80, this page moves to 8080.</span>
+                </div>
+                <div class="form-group">
+                    <label for="fleet-port">Fleet Port</label>
+                    <input type="number" id="fleet-port" name="fleet_port" value="{{ settings.FLEET_PORT }}" min="1" max="65535" step="1">
+                    <span style="font-size: 10px; opacity: 0.6; margin-top: 2px; display: block;">Port of the fleet page. 80 lets browsers leave it out.</span>
+                </div>
+            </div>
+            <div class="form-group">
+                <label>Status</label>
+                <div id="fleet-state" style="font-size: 12px; color: var(--text-primary);">--</div>
+            </div>
+            <div class="form-group" id="fleet-restart" style="display: none;">
+                <label>Restart to Apply</label>
+                <span style="font-size: 12px; color: var(--text-secondary); display: block;">Fleet changes take effect when RFObserver restarts. The sensor stops for a few seconds.</span>
+                <div style="display: flex; align-items: center; gap: 8px; margin-top: 6px;">
+                    <button type="button" id="fleet-restart-btn" class="btn-apply" style="padding: 4px 12px; font-size: 12px;">Restart Now</button>
+                    <span id="fleet-restart-status" style="font-size: 11px; color: var(--text-secondary);"></span>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
 <div class="form-actions">
     <button type="submit" id="apply-btn" class="btn-apply" disabled>
         <span id="btn-label">Apply</span>
@@ -637,7 +672,7 @@
     // absent from FormData, so the entries() loop below cannot see a
     // checked -> unchecked change.
     const boolIds = ['trigger-continuous', 'recording-ram-buffer', 'isolation-enabled', 'attribution-enabled',
-        'burst-detection-enabled', 'tone-detector-enabled', 'zms-annotations-enabled'];
+        'burst-detection-enabled', 'tone-detector-enabled', 'zms-annotations-enabled', 'fleet-enabled'];
     let initialChecks = {};
     function snapshotChecks() {
         boolIds.forEach(id => {
@@ -777,6 +812,9 @@
                 setState('error');
                 return;
             }
+            const out = await resp.json().catch(() => ({}));
+            fleetSaved();
+            if (out.restart_needed) showFleetRestart();
             // Update initial values to current
             const current = new FormData(form);
             initialMap = {};
@@ -1158,6 +1196,7 @@ async function refreshStorageBar() {
         renderIsolation(body.isolation);
         renderToneDetector(body.tone_detector);
         renderHighSensitivity(body.high_sensitivity);
+        renderFleet(body.fleet);
     } catch (e) { return; }
     const bar = document.getElementById('storage-bar');
     const legend = document.getElementById('storage-legend');
@@ -1269,6 +1308,102 @@ function renderToneDetector(td) {
         counts.appendChild(item);
     }
 }
+// Fleet master state from /api/health. Health describes the fleet that is
+// running; the card's data attributes hold the saved settings, which apply at
+// the next start, so a difference between them means a restart is needed.
+const FLEET_STATE_TEXT = {
+    running: 'Running', restarting: 'Restarting', stopped: 'Stopped', refused: 'Not started',
+};
+function renderFleet(f) {
+    const el = document.getElementById('fleet-state');
+    const card = document.getElementById('fleet-card');
+    if (!el || !card) return;
+    const wantOn = card.dataset.enabled === 'true';
+    const wantPort = Number(card.dataset.port);
+    if (!f || !f.enabled) {
+        el.textContent = 'Off';
+        if (wantOn) showFleetRestart();
+        return;
+    }
+    const parts = [(FLEET_STATE_TEXT[f.state] || f.state || '--') + ' on port ' + f.port];
+    if (f.state === 'running' && f.pid) parts.push('pid ' + f.pid);
+    if (f.restarts_total) parts.push(f.restarts_total + (f.restarts_total === 1 ? ' restart' : ' restarts'));
+    if (f.detail && f.state !== 'running') parts.push(f.detail);
+    el.textContent = parts.join('  ·  ');
+    if (!wantOn || wantPort !== f.port) showFleetRestart();
+}
+// After an apply: the form's fleet values are the saved ones now.
+function fleetSaved() {
+    const card = document.getElementById('fleet-card');
+    card.dataset.enabled = document.getElementById('fleet-enabled').checked ? 'true' : 'false';
+    card.dataset.port = document.getElementById('fleet-port').value;
+}
+function showFleetRestart() {
+    document.getElementById('fleet-restart').style.display = '';
+}
+// Restart now: POST /api/restart, wait for this server to go away, then poll
+// the address it comes back on (the fleet page when the fleet is on, else this
+// page's) once a second for up to 60 s, and go there when it answers.
+(function() {
+    const btn = document.getElementById('fleet-restart-btn');
+    const status = document.getElementById('fleet-restart-status');
+    const pause = ms => new Promise(r => setTimeout(r, ms));
+    async function answers(url, opts) {
+        try {
+            await fetch(url, Object.assign({cache: 'no-store'}, opts || {}));
+            return true;
+        } catch (e) { return false; }
+    }
+    btn.addEventListener('click', async function() {
+        btn.disabled = true;
+        status.style.color = '';
+        status.textContent = 'Restarting...';
+        let body = {};
+        let resp;
+        try {
+            resp = await fetch('/api/restart', {method: 'POST'});
+            body = await resp.json().catch(() => ({}));
+        } catch (e) {
+            status.textContent = 'Network error';
+            status.style.color = '#ff3b30';
+            btn.disabled = false;
+            return;
+        }
+        if (resp.status !== 202) {
+            status.textContent = body.detail || ('Restart refused (' + resp.status + ')');
+            status.style.color = '#ff3b30';
+            btn.disabled = false;
+            return;
+        }
+        const target = body.fleet_url || body.sensor_url;
+        // This server answers until the pipeline has stopped; wait for that
+        // (no answer, or a smaller uptime from a quick restart) first, so the
+        // poll below does not find the old one.
+        let lastUptime = null;
+        for (let i = 0; i < 30; i++) {
+            let up;
+            try {
+                const r = await fetch('/api/health', {cache: 'no-store'});
+                up = (await r.json()).uptime_sec;
+            } catch (e) { break; }
+            if (lastUptime !== null && up < lastUptime) break;
+            lastUptime = up;
+            await pause(1000);
+        }
+        status.textContent = 'Waiting for ' + target + ' ...';
+        for (let i = 0; i < 60; i++) {
+            // Another port is another origin: an opaque answer is enough.
+            if (await answers(target, {mode: 'no-cors'})) {
+                window.location.href = target;
+                return;
+            }
+            await pause(1000);
+        }
+        status.textContent = 'No answer from ' + target + ' after 60 s. Check the service.';
+        status.style.color = '#ff3b30';
+        btn.disabled = false;
+    });
+})();
 refreshStorageBar();
 setInterval(refreshStorageBar, 30000);
 </script>

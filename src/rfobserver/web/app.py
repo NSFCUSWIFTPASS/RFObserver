@@ -17,6 +17,8 @@ from rfobserver.web.gzip import SafeGZipMiddleware
 from rfobserver.web.websocket import LiveBroadcast, websocket_endpoint
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from fastapi import Response
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -38,6 +40,41 @@ class _RevalidatedStaticFiles(StaticFiles):  # type: ignore[misc,unused-ignore]
         response = super().file_response(*args, **kwargs)
         response.headers["Cache-Control"] = "no-cache"
         return response
+
+
+# The health ``fleet`` keys after ``enabled`` and ``port``, from the child's status.
+_FLEET_STATUS_KEYS = ("state", "pid", "restarts_total", "last_exit_code", "since_utc", "detail")
+
+
+def enable_fleet(
+    app: FastAPI, *, port: int, status: Callable[[], dict[str, Any]], link: bool
+) -> None:
+    """Mark this sensor as the fleet master: health reports ``status()`` under
+    ``fleet``, and with ``link`` (the fleet is started, not refused) the nav
+    bar gets a "Fleet" link to ``port`` on the host the browser used.
+
+    Set once at start: ``FLEET_*`` changes on the Config page take effect at
+    the next start, so health and the link describe the running fleet.
+    """
+    app.state.fleet_port = port
+    app.state.fleet_status = status
+    if link:
+        app.state.templates.env.globals["fleet_port"] = port
+
+
+def _fleet_health(app: FastAPI) -> dict[str, Any]:
+    status = getattr(app.state, "fleet_status", None)
+    if status is None:
+        return {"enabled": False, "port": None, **dict.fromkeys(_FLEET_STATUS_KEYS)}
+    try:
+        st = status()
+    except Exception as exc:  # health must answer whatever the fleet does
+        st = {"detail": f"status unavailable: {exc}"}
+    return {
+        "enabled": True,
+        "port": getattr(app.state, "fleet_port", None),
+        **{k: st.get(k) for k in _FLEET_STATUS_KEYS},
+    }
 
 
 def create_app(settings: AppSettings | None = None) -> FastAPI:
@@ -70,6 +107,11 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     app.state.storage_governor = None
     app.state.rfdb_writer = None
     app.state.broadcast = None
+    # Set by the pipeline (pipeline/app.py::run): the fleet child's status on
+    # a fleet master, and the callable behind POST /api/restart.
+    app.state.fleet_status = None
+    app.state.fleet_port = None
+    app.state.request_restart = None
 
     # One heavy Dashboard aggregation of each kind at a time. On a field-size DB a
     # 24 h waterfall decodes ~74k PSD blobs on the shared event loop; four at once
@@ -176,6 +218,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         rfdb = getattr(app.state, "rfdb_writer", None)
         if rfdb is not None:
             body["rfdb"] = rfdb.status()
+        # Reported only: a fleet that is down never makes the sensor degraded.
+        body["fleet"] = _fleet_health(app)
         return body
 
     def _features(s: AppSettings, sup: Any) -> dict[str, bool | None]:

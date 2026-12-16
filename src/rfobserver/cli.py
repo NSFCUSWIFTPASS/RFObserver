@@ -87,8 +87,30 @@ def main() -> None:
     fleet_p.add_argument(
         "--no-mdns", action="store_true", help="Do not look for sensors on the local network"
     )
+    fleet_p.add_argument(
+        "--no-access-log",
+        action="store_true",
+        help="Do not log each HTTP request (the sensor runs the fleet this way)",
+    )
+    fleet_p.add_argument(
+        "--self",
+        dest="self_addr",
+        metavar="ADDR:PORT",
+        help="Address of the master's own sensor page; it is always listed (needs --self-id)",
+    )
+    fleet_p.add_argument(
+        "--self-id", metavar="ID", help="Hostname (sensor id) of the master's own sensor"
+    )
+    fleet_p.add_argument(
+        "--parent-pid",
+        type=int,
+        metavar="PID",
+        help="Pid of the sensor that runs this fleet: exit when it dies, and yield CPU to it",
+    )
 
     args = parser.parse_args()
+    if args.command == "fleet":
+        args.self_sensor = _fleet_self(fleet_p, args)
 
     if args.version:
         from rfobserver.__about__ import __version__
@@ -129,7 +151,7 @@ def _run_pipeline(args: argparse.Namespace) -> None:
 
     from rfobserver.pipeline.app import run
 
-    asyncio.run(run(settings))
+    sys.exit(asyncio.run(run(settings)) or 0)
 
 
 def _run_replay(args: argparse.Namespace) -> None:
@@ -188,7 +210,31 @@ def _run_web(args: argparse.Namespace) -> None:
     uvicorn.run(app, host=settings.WEB_HOST, port=settings.WEB_PORT)
 
 
+def _fleet_self(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> tuple[str, str, int] | None:
+    """``--self ADDR:PORT --self-id ID`` -> ``(id, address, port)``; both or
+    neither (argparse exits with code 2 otherwise)."""
+    if args.self_addr is None and args.self_id is None:
+        return None
+    if args.self_addr is None or not args.self_id:
+        parser.error("--self and --self-id must be given together")
+    from rfobserver.fleet.registry import parse_address
+
+    try:
+        host, port = parse_address(args.self_addr)
+    except ValueError:
+        parser.error(f"--self must be ADDR:PORT, not {args.self_addr!r}")
+    return str(args.self_id), host, port
+
+
 def _run_fleet(args: argparse.Namespace) -> None:
+    if args.parent_pid is not None:
+        from rfobserver.pipeline.fleet_child import prepare_fleet_child
+
+        if not prepare_fleet_child(args.parent_pid):
+            sys.exit(0)  # the sensor died before PR_SET_PDEATHSIG was set
+
     from pathlib import Path
 
     log_level = args.log_level or "INFO"
@@ -199,8 +245,18 @@ def _run_fleet(args: argparse.Namespace) -> None:
 
     from rfobserver.fleet.app import create_fleet_app
 
-    app = create_fleet_app(Path(args.state_dir).resolve(), mdns=not args.no_mdns)
-    uvicorn.run(app, host=args.host, port=args.port)
+    app = create_fleet_app(
+        Path(args.state_dir).resolve(), mdns=not args.no_mdns, self_sensor=args.self_sensor
+    )
+    # A short graceful shutdown: an orphaned fleet must not hold the port on
+    # a long-lived connection.
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.port,
+        access_log=not args.no_access_log,
+        timeout_graceful_shutdown=5,
+    )
 
 
 if __name__ == "__main__":

@@ -101,6 +101,12 @@ def main() -> None:
     fleet_p.add_argument(
         "--self-id", metavar="ID", help="Hostname (sensor id) of the master's own sensor"
     )
+    fleet_p.add_argument(
+        "--parent-pid",
+        type=int,
+        metavar="PID",
+        help="Pid of the sensor that runs this fleet: exit when it dies, and yield CPU to it",
+    )
 
     args = parser.parse_args()
     if args.command == "fleet":
@@ -223,6 +229,12 @@ def _fleet_self(
 
 
 def _run_fleet(args: argparse.Namespace) -> None:
+    if args.parent_pid is not None:
+        from rfobserver.pipeline.fleet_child import prepare_fleet_child
+
+        if not prepare_fleet_child(args.parent_pid):
+            sys.exit(0)  # the sensor died before PR_SET_PDEATHSIG was set
+
     from pathlib import Path
 
     log_level = args.log_level or "INFO"
@@ -236,7 +248,15 @@ def _run_fleet(args: argparse.Namespace) -> None:
     app = create_fleet_app(
         Path(args.state_dir).resolve(), mdns=not args.no_mdns, self_sensor=args.self_sensor
     )
-    uvicorn.run(app, host=args.host, port=args.port, access_log=not args.no_access_log)
+    # A short graceful shutdown: an orphaned fleet must not hold the port on
+    # a long-lived connection.
+    uvicorn.run(
+        app,
+        host=args.host,
+        port=args.port,
+        access_log=not args.no_access_log,
+        timeout_graceful_shutdown=5,
+    )
 
 
 if __name__ == "__main__":

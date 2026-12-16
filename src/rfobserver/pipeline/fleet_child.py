@@ -10,8 +10,10 @@ The supervisor logs every line the child prints under the
 ``rfobserver.fleet_child`` logger. When the child exits it restarts it after
 a backoff that starts at 2 s, doubles while the child keeps exiting within
 30 s of starting, is capped at 60 s and resets after 5 minutes up; it never
-gives up. The child runs in its own session with ``PR_SET_PDEATHSIG`` set to
-SIGTERM (Linux), so a sensor that is SIGKILLed takes the fleet with it.
+gives up. The child runs in its own session. It is started with
+``--parent-pid`` and then sets ``PR_SET_PDEATHSIG`` to SIGTERM itself
+(Linux), so a sensor that is SIGKILLed takes the fleet with it; it also runs
+at nice 10 and off the sensor's writer core (``prepare_fleet_child``).
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ import signal
 import sys
 import time
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -72,7 +74,8 @@ def fleet_argv(settings: AppSettings, web_port: int) -> list[str]:
     ``ADDR`` is ``WEB_HOST``, or ``127.0.0.1`` when that is a wildcard; an
     IPv6 address is bracketed. A headless sensor (``web_port`` 0) has no page,
     so the pair is left out. ``--no-access-log`` keeps one line per HTTP
-    request out of the sensor's log.
+    request out of the sensor's log. ``--parent-pid`` is this process, so the
+    child can tie its life to it.
     """
     argv = [
         sys.executable,
@@ -86,6 +89,8 @@ def fleet_argv(settings: AppSettings, web_port: int) -> list[str]:
         "--state-dir",
         settings.FLEET_STATE_DIR,
         "--no-access-log",
+        "--parent-pid",
+        str(os.getpid()),
     ]
     if web_port != 0:
         addr = settings.WEB_HOST
@@ -99,11 +104,13 @@ def fleet_argv(settings: AppSettings, web_port: int) -> list[str]:
     return argv
 
 
-def _resolve_prctl() -> Callable[..., int] | None:
-    """``libc.prctl``, bound once in the parent, or None where it is not available.
+def _set_pdeathsig() -> bool:
+    """In the fleet child: get SIGTERM when the sensor dies (Linux).
 
-    Resolved here and not in the child: importing ctypes and loading libc
-    between fork and exec could deadlock on the import or loader locks.
+    Done in the child after exec, not as ``preexec_fn``: with ``preexec_fn``
+    CPython must fully fork() the sensor (gigabytes of RSS) instead of
+    vfork, which stalls its capture threads. Returns False where ``prctl``
+    is not available.
     """
     try:
         import ctypes
@@ -111,23 +118,47 @@ def _resolve_prctl() -> Callable[..., int] | None:
         prctl = ctypes.CDLL("libc.so.6", use_errno=True).prctl
         prctl.argtypes = [ctypes.c_int, ctypes.c_ulong]
         prctl.restype = ctypes.c_int
+        return bool(prctl(_PR_SET_PDEATHSIG, int(signal.SIGTERM)) == 0)
     except (ImportError, OSError, AttributeError):
-        return None
-    return cast("Callable[..., int]", prctl)
+        return False
 
 
-_PRCTL = _resolve_prctl()
-_SIGTERM = int(signal.SIGTERM)
+def _yield_to_sensor() -> None:
+    """In the fleet child: run at nice 10 and off the last core.
 
-
-def _set_pdeathsig() -> None:
-    """In the child, before exec: get SIGTERM when the parent dies (Linux).
-
-    Only calls the ``prctl`` bound in the parent; it is never passed as
-    ``preexec_fn`` when that is not available.
+    The sensor pins its file writer to the last core (``os.cpu_count() - 1``);
+    the fleet stays off it where the box has more than one core. Errors are
+    logged at debug and ignored.
     """
-    if _PRCTL is not None:
-        _PRCTL(_PR_SET_PDEATHSIG, _SIGTERM)
+    try:
+        os.nice(10)
+    except (OSError, AttributeError) as exc:
+        logger.debug("fleet child could not lower its priority: %s", exc)
+    setaffinity = getattr(os, "sched_setaffinity", None)
+    total = os.cpu_count() or 1
+    if setaffinity is None or total < 2:
+        return
+    try:
+        cores = set(os.sched_getaffinity(0)) - {total - 1}
+        if cores:
+            setaffinity(0, cores)
+    except OSError as exc:
+        logger.debug("fleet child could not leave the writer core: %s", exc)
+
+
+def prepare_fleet_child(parent_pid: int) -> bool:
+    """First thing in the fleet child: tie its life to the sensor and yield to it.
+
+    Sets ``PR_SET_PDEATHSIG`` (SIGTERM), then returns False when the parent
+    is no longer ``parent_pid`` (it died before the ``prctl``, so the signal
+    will never come; the caller exits). Otherwise lowers the priority and
+    leaves the writer core, and returns True.
+    """
+    _set_pdeathsig()
+    if os.getppid() != parent_pid:
+        return False
+    _yield_to_sensor()
+    return True
 
 
 _ERROR_LINE = re.compile(
@@ -244,10 +275,9 @@ class FleetChild:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 start_new_session=True,
-                preexec_fn=_set_pdeathsig if _PRCTL is not None else None,
                 limit=_LINE_LIMIT_BYTES,
             )
-        except Exception as exc:  # OSError, or SubprocessError from preexec_fn
+        except Exception as exc:  # OSError and the like
             logger.warning("fleet child failed to start: %s", exc)
             self._last_line = self._last_error = f"failed to start: {exc}"
             return None, self._clock() - started

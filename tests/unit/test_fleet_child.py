@@ -242,20 +242,117 @@ async def test_cancelled_run_stops_the_child(caplog):
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="PR_SET_PDEATHSIG is Linux")
-async def test_child_gets_pdeathsig(caplog):
+async def test_child_sets_its_own_pdeathsig(caplog):
+    """The spawn has no preexec_fn; prepare_fleet_child sets the signal in the child."""
     caplog.set_level(logging.INFO, logger=_LOGGER)
     code = (
-        "import ctypes, time\n"
+        "import ctypes, os, time\n"
+        "from rfobserver.pipeline.fleet_child import prepare_fleet_child\n"
         "libc = ctypes.CDLL('libc.so.6', use_errno=True)\n"
         "v = ctypes.c_int(0)\n"
         "libc.prctl(2, ctypes.byref(v))\n"
-        "print('pdeathsig', v.value, flush=True)\n"
+        "before = v.value\n"
+        "ok = prepare_fleet_child(os.getppid())\n"
+        "libc.prctl(2, ctypes.byref(v))\n"
+        "print('pdeathsig', before, v.value, ok, os.nice(0), flush=True)\n"
         "time.sleep(30)\n"
     )
     child = FleetChild(_py(code))
     async with _running(child):
         await _until(lambda: _logged(caplog, "pdeathsig"))
-    assert _logged(caplog, "pdeathsig 15")
+    assert _logged(caplog, f"pdeathsig 0 15 True {min(os.nice(0) + 10, 19)}")
+
+
+def test_spawn_has_no_preexec_fn(monkeypatch):
+    """A preexec_fn forces a full fork() of the sensor instead of vfork."""
+    seen: list[dict] = []
+
+    async def fake_exec(*args, **kwargs):
+        seen.append(kwargs)
+        raise OSError("no spawn in this test")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    child = FleetChild(_py("pass"))
+    asyncio.run(child._run_once())
+    assert seen and seen[0].get("preexec_fn") is None
+    assert seen[0]["start_new_session"] is True
+
+
+def test_prepare_exits_when_the_parent_is_gone(monkeypatch):
+    from rfobserver.pipeline import fleet_child as fc
+
+    calls: list[str] = []
+    monkeypatch.setattr(fc, "_set_pdeathsig", lambda: calls.append("pdeathsig") or True)
+    monkeypatch.setattr(fc, "_yield_to_sensor", lambda: calls.append("yield"))
+    monkeypatch.setattr(os, "getppid", lambda: 4242)
+    assert fc.prepare_fleet_child(4242) is True
+    assert calls == ["pdeathsig", "yield"]
+    calls.clear()
+    assert fc.prepare_fleet_child(999) is False  # reparented: the sensor is gone
+    assert calls == ["pdeathsig"]
+
+
+def test_yield_to_sensor_nices_and_leaves_the_writer_core(monkeypatch):
+    from rfobserver.pipeline import fleet_child as fc
+
+    nices: list[int] = []
+    pinned: list[set[int]] = []
+    monkeypatch.setattr(os, "nice", lambda n: nices.append(n) or n)
+    monkeypatch.setattr(os, "cpu_count", lambda: 6)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1, 2, 3, 4, 5}, raising=False)
+    monkeypatch.setattr(
+        os, "sched_setaffinity", lambda pid, c: pinned.append(set(c)), raising=False
+    )
+    fc._yield_to_sensor()
+    assert nices == [10]
+    assert pinned == [{0, 1, 2, 3, 4}]
+
+    # One core: nothing to leave.
+    pinned.clear()
+    monkeypatch.setattr(os, "cpu_count", lambda: 1)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0}, raising=False)
+    fc._yield_to_sensor()
+    assert pinned == []
+
+
+def test_yield_to_sensor_ignores_errors(monkeypatch):
+    from rfobserver.pipeline import fleet_child as fc
+
+    def fail(*a):
+        raise OSError("denied")
+
+    monkeypatch.setattr(os, "nice", fail)
+    monkeypatch.setattr(os, "cpu_count", lambda: 4)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 1, 2, 3}, raising=False)
+    monkeypatch.setattr(os, "sched_setaffinity", fail, raising=False)
+    fc._yield_to_sensor()  # no raise
+
+
+def test_fleet_cli_parent_pid(monkeypatch, tmp_path):
+    import uvicorn
+
+    from rfobserver import cli
+    from rfobserver.pipeline import fleet_child as fc
+
+    calls: list[dict] = []
+    prepared: list[int] = []
+    alive = {"v": True}
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: calls.append(kw))
+    monkeypatch.setattr(fc, "prepare_fleet_child", lambda pid: prepared.append(pid) or alive["v"])
+    base = ["rfobserver", "fleet", "--state-dir", str(tmp_path), "--no-mdns"]
+
+    monkeypatch.setattr(sys, "argv", base)
+    cli.main()
+    assert prepared == [] and len(calls) == 1  # no --parent-pid: run as a standalone fleet
+
+    monkeypatch.setattr(sys, "argv", [*base, "--parent-pid", "123"])
+    cli.main()
+    assert prepared == [123] and len(calls) == 2
+
+    alive["v"] = False
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert exc.value.code == 0 and len(calls) == 2  # parent gone: never serves
 
 
 def test_refused_shape():
@@ -291,7 +388,7 @@ def test_fleet_argv():
     s = _settings(WEB_HOST="0.0.0.0", FLEET_MDNS=True)
     assert fleet_argv(s, 8080) == head + [
         "--host", "0.0.0.0", "--port", "80", "--state-dir", "fleet", "--no-access-log",
-        "--self", "127.0.0.1:8080", "--self-id", "nano",
+        "--parent-pid", str(os.getpid()), "--self", "127.0.0.1:8080", "--self-id", "nano",
     ]  # fmt: skip
     assert fleet_argv(_settings(WEB_HOST="::"), 8080)[-3] == "127.0.0.1:8080"
 
@@ -310,7 +407,7 @@ def test_fleet_argv():
     assert "--self" not in headless and "--self-id" not in headless
     assert headless == head + [
         "--host", "0.0.0.0", "--port", "80", "--state-dir", "fleet", "--no-access-log",
-        "--no-mdns",
+        "--parent-pid", str(os.getpid()), "--no-mdns",
     ]  # fmt: skip
 
 
@@ -351,6 +448,8 @@ def test_fleet_cli_no_access_log(monkeypatch, tmp_path):
         monkeypatch.setattr(sys, "argv", argv)
         cli.main()
         assert calls[-1]["access_log"] is want
+        # An orphaned fleet must not hold the port on a long-lived connection.
+        assert calls[-1]["timeout_graceful_shutdown"] == 5
 
 
 async def test_long_output_line_keeps_the_child_drained(caplog):
@@ -372,25 +471,6 @@ async def test_long_output_line_keeps_the_child_drained(caplog):
         assert _logged(caplog, "a" * 100_000)
         assert _logged(caplog, "truncated")
         assert child.status()["state"] == "running"
-
-
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="preexec_fn needs prctl")
-async def test_preexec_failure_backs_off_and_never_raises(monkeypatch):
-    from rfobserver.pipeline import fleet_child as fc
-
-    def boom() -> None:
-        raise RuntimeError("preexec boom")
-
-    monkeypatch.setattr(fc, "_set_pdeathsig", boom)
-    sleep = _FakeSleep(block_after=2)
-    child = FleetChild(_py("pass"), sleep=sleep)
-    async with _running(child) as task:
-        await asyncio.wait_for(sleep.reached.wait(), 10)
-        assert not task.done()
-        st = child.status()
-        assert st["state"] == "restarting"
-        assert "preexec" in st["detail"]
-        assert st["restarts_total"] == 2
 
 
 async def test_unexpected_supervisor_error_backs_off(monkeypatch):

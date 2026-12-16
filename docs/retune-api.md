@@ -67,7 +67,7 @@ Errors:
 | Status | Meaning |
 |---|---|
 | 400 | The frequency is out of range for the radio. Nothing changed. |
-| 502 | The tune failed, or the stream could not be stopped for it. The old frequency is restored; other edits in the body are saved. Settings and `.env` name the frequency the radio is at. |
+| 502 | The tune failed: the old frequency is restored, other edits in the body are saved, and settings and `.env` name the frequency the radio is at. Or the stream could not be stopped for it: settings keep the old frequency, but the receiver loop has stopped ("Receiver loop crashed" in the log), so restart the sensor. |
 | 504 | The retune did not complete within 5 s. The settings are kept and the radio still retunes. If that tune then fails, the sensor points settings and `.env` back at the frequency the radio is at. |
 
 ## Several sensors: `POST /fleet/api/retune`

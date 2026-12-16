@@ -167,6 +167,26 @@ async def test_failed_start_reports_last_line():
         assert st["last_exit_code"] == 1
 
 
+async def test_failed_start_detail_is_the_error_not_the_shutdown_lines():
+    # uvicorn logs the bind error, then its lifespan shutdown lines, then exits 1.
+    sleep = _FakeSleep(block_after=1)
+    child = FleetChild(
+        _py(
+            "import sys; print('INFO:     Application startup complete.'); "
+            'print("ERROR:    [Errno 98] error while attempting to bind on address '
+            "('0.0.0.0', 80): address already in use\"); "
+            "print('INFO:     Waiting for application shutdown.'); "
+            "print('INFO:     Application shutdown complete.'); sys.exit(1)"
+        ),
+        sleep=sleep,
+    )
+    async with _running(child):
+        await asyncio.wait_for(sleep.reached.wait(), 10)
+        st = child.status()
+        assert st["state"] == "restarting"
+        assert "address already in use" in st["detail"]
+
+
 async def test_spawn_error_never_raises():
     sleep = _FakeSleep(block_after=2)
     child = FleetChild(["/nonexistent/rfobserver-fleet-binary"], sleep=sleep)
@@ -396,3 +416,20 @@ async def test_run_after_stop_does_not_start():
     await asyncio.wait_for(child.run(), 5)
     assert child.status()["state"] == "stopped"
     assert child.status()["pid"] is None
+
+
+@pytest.mark.parametrize(
+    ("line", "is_error"),
+    [
+        ("ERROR:    [Errno 98] error while attempting to bind: address already in use", True),
+        ("2026-12-16 11:34:56,411 rfobserver.fleet.app ERROR could not open state", True),
+        ("Traceback (most recent call last):", True),
+        ("OSError: [Errno 98] Address already in use", True),
+        ("INFO:     Application shutdown complete.", False),
+        ("2026-12-16 11:34:56,492 httpx WARNING poll error for sensor-2", False),
+    ],
+)
+def test_error_line_detection(line, is_error):
+    from rfobserver.pipeline.fleet_child import _looks_like_error
+
+    assert _looks_like_error(line) is is_error

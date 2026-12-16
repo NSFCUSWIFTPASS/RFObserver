@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import signal
 import sys
 import time
@@ -129,6 +130,17 @@ def _set_pdeathsig() -> None:
         _PRCTL(_PR_SET_PDEATHSIG, _SIGTERM)
 
 
+_ERROR_LINE = re.compile(
+    r"^(ERROR|CRITICAL)\b|\s(ERROR|CRITICAL)\s|^Traceback|^\w+(Error|Exception):"
+)
+
+
+def _looks_like_error(line: str) -> bool:
+    """A child output line worth reporting as the reason it exited: one logged
+    at ERROR or CRITICAL (uvicorn's or ours), or a traceback's first or last line."""
+    return _ERROR_LINE.search(line) is not None
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -159,6 +171,9 @@ class FleetChild:
         self._stopping = False
         self._backoff = _BACKOFF_START_SEC
         self._last_line: str | None = None
+        # The last line that reads as an error: uvicorn logs its shutdown
+        # lines after a bind error, so the last line alone would hide it.
+        self._last_error: str | None = None
         self._state = "stopped"
         self._since_utc: str | None = _now_iso()
         self._restarts_total = 0
@@ -203,7 +218,7 @@ class FleetChild:
                     code, up_sec = await self._run_once()
                 except Exception as exc:  # never raise into the sensor's run()
                     logger.exception("fleet supervisor error")
-                    self._last_line = f"supervisor error: {exc}"
+                    self._last_line = self._last_error = f"supervisor error: {exc}"
                     code, up_sec = None, 0.0
                 if self._stopping:
                     break
@@ -220,6 +235,7 @@ class FleetChild:
         The exit code is None when the child could not be started at all.
         """
         self._last_line = None
+        self._last_error = None
         started = self._clock()
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -233,7 +249,7 @@ class FleetChild:
             )
         except Exception as exc:  # OSError, or SubprocessError from preexec_fn
             logger.warning("fleet child failed to start: %s", exc)
-            self._last_line = f"failed to start: {exc}"
+            self._last_line = self._last_error = f"failed to start: {exc}"
             return None, self._clock() - started
         self._proc = proc
         if self._stopping:
@@ -259,7 +275,7 @@ class FleetChild:
         return code, self._clock() - started
 
     async def _pump(self, proc: asyncio.subprocess.Process) -> None:
-        """Log each line of the child's output and keep the last non-empty one."""
+        """Log each line of the child's output; keep the last one and the last error."""
         stream = proc.stdout
         if stream is None:
             return
@@ -276,6 +292,8 @@ class FleetChild:
             line = raw.decode("utf-8", errors="replace").rstrip()
             if line:
                 self._last_line = line
+                if _looks_like_error(line):
+                    self._last_error = line
                 child_logger.info("%s", line)
 
     async def _backoff_then_restart(self, code: int | None, up_sec: float) -> None:
@@ -286,8 +304,10 @@ class FleetChild:
         delay = self._backoff
         if up_sec < _QUICK_EXIT_SEC:
             self._backoff = min(self._backoff * 2, _BACKOFF_MAX_SEC)
-        detail = self._last_line or (
-            f"exited with code {code}" if code is not None else "failed to start"
+        detail = (
+            self._last_error
+            or self._last_line
+            or (f"exited with code {code}" if code is not None else "failed to start")
         )
         self._set_state("restarting", detail)
         logger.warning(

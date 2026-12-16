@@ -139,6 +139,20 @@ async def test_start_only_body_is_fast_path(live_app: LiveApp) -> None:
 
 
 @pytest.mark.asyncio
+async def test_fast_path_with_a_fleet_change_says_restart_needed(live_app: LiveApp) -> None:
+    client, processor, cfg = live_app
+    r = await client.post(
+        "/config/apply",
+        json={"frequency_start": 941000000, "frequency_end": 941000000, "fleet_enabled": True},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["retune"]["applied"] == "radio"
+    assert body["restart_needed"] is True
+    assert cfg.FLEET_ENABLED is True
+
+
+@pytest.mark.asyncio
 async def test_out_of_range_rejected_before_mutation(live_app: LiveApp) -> None:
     client, processor, cfg = live_app
     gain = cfg.GAIN

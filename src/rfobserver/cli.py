@@ -145,7 +145,7 @@ def _run_pipeline(args: argparse.Namespace) -> None:
 
     from rfobserver.pipeline.app import run
 
-    asyncio.run(run(settings))
+    sys.exit(asyncio.run(run(settings)) or 0)
 
 
 def _run_replay(args: argparse.Namespace) -> None:

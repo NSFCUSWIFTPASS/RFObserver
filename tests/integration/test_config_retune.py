@@ -3,20 +3,23 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
 
 from rfobserver.capture.mock_receiver import MockReceiver
+from rfobserver.config import AppSettings
+from rfobserver.web.routes import config as config_routes
 from tests.integration.test_config_live import _wait_for_chunks, live_app, settings  # noqa: F401
 
 if TYPE_CHECKING:
     from httpx import AsyncClient
 
-    from rfobserver.config import AppSettings
     from rfobserver.pipeline.streaming import StreamingProcessor
 
     LiveApp = tuple[AsyncClient, StreamingProcessor, AppSettings]
@@ -35,6 +38,80 @@ async def test_frequency_apply_retunes_fast(live_app: LiveApp) -> None:
     assert "RFOBS_FREQUENCY_START=941000000" in Path(".env").read_text()
     ident = (await client.get("/api/identity")).json()
     assert ident["center_freq_hz"] == 941e6
+
+
+@pytest.mark.asyncio
+async def test_fast_path_persists_after_the_reply(
+    live_app: LiveApp, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, processor, cfg = live_app
+    transport = client._transport
+    app = transport.app  # type: ignore[attr-defined]
+    replied = {"done": False}
+
+    async def watch_reply(scope: Any, receive: Any, send: Any) -> None:
+        async def send_and_note(message: Any) -> None:
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body"):
+                replied["done"] = True
+
+        await app(scope, receive, send_and_note)
+
+    persisted_after_reply: list[bool] = []
+    real_persist = config_routes._persist_settings
+
+    def persist(settings: Any) -> None:
+        persisted_after_reply.append(replied["done"])
+        real_persist(settings)
+
+    monkeypatch.setattr(transport, "app", watch_reply)
+    monkeypatch.setattr(config_routes, "_persist_settings", persist)
+    r = await client.post(
+        "/config/apply", json={"frequency_start": 941000000, "frequency_end": 941000000}
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["retune"]["applied"] == "radio"
+    # The ASGI transport runs background tasks before returning the response.
+    assert persisted_after_reply == [True]
+    assert "RFOBS_FREQUENCY_START=941000000" in Path(".env").read_text()
+
+
+def test_persist_settings_is_serialized(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A persist that read old values cannot overwrite a later one."""
+    monkeypatch.chdir(tmp_path)
+    cfg = AppSettings(FREQUENCY_START=915_000_000, FREQUENCY_END=915_000_000, _env_file=None)
+    real_write = Path.write_text
+    writing = threading.Event()
+    active = {"now": 0, "max": 0}
+    calls = {"n": 0}
+
+    def slow_write(self: Path, data: str, *a: Any, **k: Any) -> int:
+        active["now"] += 1
+        active["max"] = max(active["max"], active["now"])
+        calls["n"] += 1
+        if calls["n"] == 1:
+            writing.set()
+            time.sleep(0.2)
+        try:
+            return real_write(self, data, *a, **k)
+        finally:
+            active["now"] -= 1
+
+    monkeypatch.setattr(Path, "write_text", slow_write)
+    first = threading.Thread(target=config_routes._persist_settings, args=(cfg,))
+    first.start()
+    assert writing.wait(5.0)
+    object.__setattr__(cfg, "FREQUENCY_START", 941_000_000)
+    object.__setattr__(cfg, "FREQUENCY_END", 941_000_000)
+    second = threading.Thread(target=config_routes._persist_settings, args=(cfg,))
+    second.start()
+    first.join(5.0)
+    second.join(5.0)
+
+    assert active["max"] == 1, "two persists wrote .env at once"
+    env = (tmp_path / ".env").read_text()
+    assert "RFOBS_FREQUENCY_START=941000000" in env
+    assert "RFOBS_FREQUENCY_END=941000000" in env
 
 
 @pytest.mark.asyncio

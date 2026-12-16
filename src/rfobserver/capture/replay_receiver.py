@@ -21,6 +21,8 @@ from rfobserver.capture.mock_receiver import MockReceiver
 from rfobserver.capture.sigmf_reader import SigmfCapture, to_sc16_int32
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from rfobserver.capture.receiver import ReceiverConfig
 
 logger = logging.getLogger(__name__)
@@ -126,7 +128,12 @@ class FileReplayReceiver(MockReceiver):
         packed[1::2] = q
         out_buf[start:] = packed.view(np.int32)
 
-    def recv_chunk(self, out_buf: np.ndarray[Any, np.dtype[Any]]) -> int:
+    def recv_chunk(
+        self,
+        out_buf: np.ndarray[Any, np.dtype[Any]],
+        *,
+        stop: Callable[[], bool] | None = None,
+    ) -> int:
         n = len(out_buf)  # samples requested
         if self._n <= 0:
             # Empty capture: looping would otherwise spin resetting `remaining`

@@ -16,16 +16,25 @@ import time
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
 
 from rfobserver.capture.tuning import TuneInfo
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
 logger = logging.getLogger(__name__)
 
 _LO_LOCK_MAX_WAIT_SEC = 1.0
 _DRAIN_MAX_SEC = 1.0
+# Per-call timeout while draining after stop_cont. The drain normally ends on
+# the end-of-burst packet and never waits this long.
+_DRAIN_RECV_TIMEOUT = 0.1
+# Most samples one recv() call asks for while streaming, so a retune can
+# interrupt a chunk read within about this long.
+RECV_SLICE_SEC = 0.002
 
 
 @dataclass
@@ -62,7 +71,7 @@ class IReceiver(Protocol):
 
     # Streaming capture
     def start_streaming(self, center_freq_hz: int) -> None: ...
-    def recv_chunk(self, out_buf: np.ndarray) -> int: ...
+    def recv_chunk(self, out_buf: np.ndarray, *, stop: Callable[[], bool] | None = None) -> int: ...
     def stop_streaming(self) -> None: ...
 
     # UHD overflow loss: gaps from the last recv_chunk() as
@@ -282,11 +291,14 @@ class Receiver:
 
         logger.info("Started continuous streaming at %d Hz", center_freq_hz)
 
-    def recv_chunk(self, out_buf: np.ndarray) -> int:
+    def recv_chunk(self, out_buf: np.ndarray, *, stop: Callable[[], bool] | None = None) -> int:
         """Fill *out_buf* (int32, SC16) with samples from the running stream.
 
         Calls ``rx_streamer.recv()`` in a loop until the buffer is full and
-        returns the number of samples received. A UHD overflow ("O") drops
+        returns the number of samples received. Each call asks for at most
+        ``RECV_SLICE_SEC`` of samples in whole packets (at least one), and
+        between calls a *stop* that returns True ends the read early with the
+        samples received so far. A UHD overflow ("O") drops
         samples between packets; every packet carries a time_spec, so the loss
         before a packet is measured exactly in integer ticks and reported via
         ``last_gaps`` (offsets into *out_buf*) and the cumulative
@@ -302,9 +314,11 @@ class Receiver:
         rx_md = uhd.types.RXMetadata()
         gaps: list[tuple[int, int]] = []
         first_time: float | None = None
+        spp = int(self.rx_streamer.get_max_num_samps())
+        per_call = max(spp, int(self._stream_rate * RECV_SLICE_SEC) // spp * spp)
 
         while total < target:
-            n = self.rx_streamer.recv(out_buf[total:], rx_md, timeout=1.0)
+            n = self.rx_streamer.recv(out_buf[total : total + per_call], rx_md, timeout=1.0)
             if rx_md.error_code == uhd.types.RXMetadataErrorCode.overflow:
                 logger.warning("UHD overflow (O): lost samples")
             elif rx_md.error_code != uhd.types.RXMetadataErrorCode.none:
@@ -324,6 +338,8 @@ class Receiver:
                 else:
                     self._next_tick = None
             total += n
+            if stop is not None and total < target and stop():
+                break
 
         self.last_gaps = gaps
         self.last_device_time = first_time
@@ -342,7 +358,11 @@ class Receiver:
             self._drain_buf = np.zeros(self.rx_streamer.get_max_num_samps(), dtype=np.int32)
         md = uhd.types.RXMetadata()
         deadline = time.monotonic() + _DRAIN_MAX_SEC
-        while self.rx_streamer.recv(self._drain_buf, md, 0.01) > 0:
+        # UHD marks the last packet after stop_cont with end_of_burst; a call
+        # that times out with nothing (returns 0) also ends the drain.
+        while self.rx_streamer.recv(self._drain_buf, md, _DRAIN_RECV_TIMEOUT) > 0:
+            if md.end_of_burst:
+                break
             if time.monotonic() > deadline:
                 logger.warning("Stream drain did not finish within %.1fs", _DRAIN_MAX_SEC)
                 break

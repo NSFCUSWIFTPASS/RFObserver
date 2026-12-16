@@ -32,12 +32,15 @@ import queue
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from rfobserver.capture.receiver import CaptureResult, RawCapture, ReceiverConfig
 from rfobserver.capture.tuning import TuneInfo
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -268,7 +271,9 @@ class RtlSdrReceiver:
         self._pending = b""
         self._drop_pending = 0
 
-    def recv_chunk(self, out_buf: np.ndarray[Any, Any]) -> int:
+    def recv_chunk(
+        self, out_buf: np.ndarray[Any, Any], *, stop: Callable[[], bool] | None = None
+    ) -> int:
         """Fill *out_buf* (int32, SC16) from the stream; returns samples written.
 
         Blocks dropped while the pipeline was behind are reported as one gap

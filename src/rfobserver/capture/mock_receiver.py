@@ -6,12 +6,15 @@ import asyncio
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
 from rfobserver.capture.receiver import CaptureResult, RawCapture, ReceiverConfig
 from rfobserver.capture.tuning import TuneInfo
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 logger = logging.getLogger(__name__)
 
@@ -105,7 +108,12 @@ class MockReceiver:
     def rx_freq_range(self) -> tuple[float, float]:
         return (0.0, 1e12)
 
-    def recv_chunk(self, out_buf: np.ndarray[Any, np.dtype[Any]]) -> int:
+    def recv_chunk(
+        self,
+        out_buf: np.ndarray[Any, np.dtype[Any]],
+        *,
+        stop: Callable[[], bool] | None = None,
+    ) -> int:
         """Fill *out_buf* (int32, SC16) with synthetic samples.
 
         Sleeps for the equivalent real-time duration to simulate hardware pacing.

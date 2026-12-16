@@ -57,12 +57,15 @@ class _Usrp:
 class _Metadata:
     def __init__(self) -> None:
         self.error_code = NONE
+        self.end_of_burst = False
 
 
 class _Streamer:
-    def __init__(self, calls: list[str], queued: int = 0) -> None:
+    def __init__(self, calls: list[str], queued: int = 0, eob: bool = False) -> None:
         self.calls = calls
         self.queued = queued
+        # Mark the last queued packet end_of_burst, as UHD does after stop_cont.
+        self.eob = eob
         self.recv_timeouts: list[float] = []
         self.reads = 0
 
@@ -75,9 +78,11 @@ class _Streamer:
     def recv(self, buf: Any, md: Any, timeout: float) -> int:
         assert len(buf) >= 64
         self.recv_timeouts.append(timeout)
+        md.end_of_burst = False
         if self.queued:
             self.queued -= 1
             self.reads += 1
+            md.end_of_burst = self.eob and self.queued == 0
             return 64
         return 0
 
@@ -101,11 +106,11 @@ def fake_uhd(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _usrp_receiver(
-    calls: list[str], lock_on_poll: int | None, queued: int = 0
+    calls: list[str], lock_on_poll: int | None, queued: int = 0, eob: bool = False
 ) -> tuple[Receiver, _Streamer]:
     rx = Receiver(ReceiverConfig(gain_db=30, bandwidth_hz=1000, duration_sec=1.0))
     rx.usrp = _Usrp(calls, lock_on_poll)
-    streamer = _Streamer(calls, queued)
+    streamer = _Streamer(calls, queued, eob)
     rx.rx_streamer = streamer
     return rx, streamer
 
@@ -140,8 +145,19 @@ def test_usrp_stop_streaming_drains(fake_uhd: None) -> None:
     rx.start_streaming(915_000_000)
     rx.stop_streaming()
     assert streamer.reads == 3 and streamer.queued == 0
-    assert set(streamer.recv_timeouts) == {0.01}
+    # No end_of_burst: the call that returns 0 ends the drain, as before.
+    assert len(streamer.recv_timeouts) == 4
+    assert set(streamer.recv_timeouts) == {receiver_mod._DRAIN_RECV_TIMEOUT} == {0.1}
     assert calls.index("stop") < len(calls)
+
+
+def test_usrp_drain_ends_on_end_of_burst(fake_uhd: None) -> None:
+    calls: list[str] = []
+    rx, streamer = _usrp_receiver(calls, lock_on_poll=1, queued=2, eob=True)
+    rx.start_streaming(915_000_000)
+    rx.stop_streaming()
+    assert streamer.reads == 2
+    assert len(streamer.recv_timeouts) == 2, "no extra call waits for a timeout"
 
 
 def test_mock_and_rtl_tune_info_nullable() -> None:

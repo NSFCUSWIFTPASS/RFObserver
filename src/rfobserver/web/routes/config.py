@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import logging
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from pydantic import SecretStr
 
@@ -57,41 +58,48 @@ async def config_page(request: Request) -> Any:
     )
 
 
+# Serializes .env writes: a persist that runs after the reply (fast retune)
+# can overlap another request's.
+_PERSIST_LOCK = threading.Lock()
+
+
 def _persist_settings(settings: Any) -> None:
     """Write current settings to .env for persistence across restarts.
 
     Pydantic-settings reads .env on startup (env_prefix=RFOBS_),
-    so this ensures all runtime changes survive a restart.
+    so this ensures all runtime changes survive a restart. The settings are
+    read under the lock, so the last write holds the latest values.
     """
     from rfobserver.config import AppSettings
 
     defaults = AppSettings(_env_file=None)
     env_path = Path(".env")
 
-    lines: list[str] = []
-    for field_name in type(settings).model_fields:
-        if field_name == "zms":
-            continue  # computed properties, not settable
-        val = getattr(settings, field_name)
-        default_val = getattr(defaults, field_name)
+    with _PERSIST_LOCK:
+        lines: list[str] = []
+        for field_name in type(settings).model_fields:
+            if field_name == "zms":
+                continue  # computed properties, not settable
+            val = getattr(settings, field_name)
+            default_val = getattr(defaults, field_name)
 
-        # Skip unchanged defaults to keep .env clean
-        if val == default_val:
-            continue
+            # Skip unchanged defaults to keep .env clean
+            if val == default_val:
+                continue
 
-        # Handle SecretStr
-        if isinstance(val, SecretStr):
-            val = val.get_secret_value()
-        elif val is None:
-            continue
+            # Handle SecretStr
+            if isinstance(val, SecretStr):
+                val = val.get_secret_value()
+            elif val is None:
+                continue
 
-        lines.append(f"RFOBS_{field_name}={val}")
+            lines.append(f"RFOBS_{field_name}={val}")
 
-    try:
-        env_path.write_text("\n".join(lines) + "\n" if lines else "")
-        logger.debug("Settings persisted to %s (%d values)", env_path, len(lines))
-    except OSError:
-        logger.warning("Failed to persist settings to %s", env_path)
+        try:
+            env_path.write_text("\n".join(lines) + "\n" if lines else "")
+            logger.debug("Settings persisted to %s (%d values)", env_path, len(lines))
+        except OSError:
+            logger.warning("Failed to persist settings to %s", env_path)
 
 
 def _rx_range(request: Request) -> tuple[float, float]:
@@ -129,7 +137,7 @@ def _is_single(start: int, end: int, step: int) -> bool:
 
 
 @router.post("/apply")
-async def apply_config(request: Request) -> dict[str, Any]:
+async def apply_config(request: Request, background_tasks: BackgroundTasks) -> dict[str, Any]:
     """Apply configuration changes to the running pipeline."""
     settings = request.app.state.settings
     processor = getattr(request.app.state, "processor", None)
@@ -429,7 +437,8 @@ async def apply_config(request: Request) -> dict[str, Any]:
             if not replaying:
                 _persist_settings(settings)
             raise HTTPException(status_code=502, detail=f"Retune failed: {result.error}")
-        _persist_settings(settings)
+        # Written after the reply: the radio is already tuned, and .env takes ~17 ms.
+        background_tasks.add_task(_persist_settings, settings)
         logger.info("Config applied (retune): %s", changed)
         return {"status": "ok", "changed": changed, "retune": result.to_dict()}
 

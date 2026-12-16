@@ -2153,6 +2153,14 @@ class StreamingProcessor:
         reconf_waiters: list[Future[RetuneResult]] | None = None
         reconf_target = 0
 
+        def _stop_read() -> bool:
+            """True when a stop, reconfigure or retune should end the read."""
+            return (
+                not self._running
+                or self._config_generation != my_gen
+                or self._tune_generation != my_tune_gen
+            )
+
         def _note_start() -> None:
             nonlocal tune_pos, tune_valid_from
             tune_pos = self._pre_trigger_buf.total_written
@@ -2343,7 +2351,7 @@ class StreamingProcessor:
                             buf = np.zeros(self._chunk_samples, dtype=np.int32)
 
                         recv_time = time.monotonic()
-                        n = self._receiver.recv_chunk(buf)
+                        n = self._receiver.recv_chunk(buf, stop=_stop_read)
                         t_recv_done = time.monotonic()
                         self._count_live_chunk(n)
                         capture_time = self._capture_clock.chunk_start(
@@ -2353,7 +2361,12 @@ class StreamingProcessor:
                             time.time(),
                         )
 
-                        if n < len(buf):
+                        # A read cut short by a retune, reconfigure or stop: its
+                        # samples (old tuning) go to the ring, recordings and
+                        # scheduled captures, but not to PSD and bursts, which
+                        # assume whole chunks.
+                        interrupted = n < len(buf) and _stop_read()
+                        if n < len(buf) and not interrupted:
                             logger.warning("recv_chunk short: %d/%d samples", n, len(buf))
 
                         # Lossless replay with isolation: hold the ring write
@@ -2415,7 +2428,10 @@ class StreamingProcessor:
                         # slot so no chunk is ever dropped, but poll ``_running``
                         # on a short timeout so shutdown can't wedge the thread on
                         # a full queue.
-                        if self._drop_on_overflow:
+                        if interrupted:
+                            with contextlib.suppress(queue.Full):
+                                self._buf_pool.put_nowait(buf)
+                        elif self._drop_on_overflow:
                             try:
                                 self._chunk_queue.put_nowait(
                                     (buf, recv_time, chunk_start, capture_time, center_freq)

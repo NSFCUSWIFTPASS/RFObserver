@@ -8,9 +8,11 @@ Every test is bounded by timeouts and stops the processor in teardown.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import pytest
 
 from rfobserver.capture.mock_receiver import MockReceiver
@@ -123,6 +125,73 @@ async def test_retune_does_not_reopen(
     await _wait_for_chunks(proc, 3)
     assert proc._tuned_hz == F1
     assert res.to_dict()["applied"] == "radio"
+
+
+async def test_retune_interrupts_the_current_read(
+    live: StreamingProcessor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A retune ends the running recv_chunk through its stop callable; the
+    short chunk's samples (old tuning) reach the ring but not the PSD queue."""
+    proc = live
+    rx = proc._receiver
+    real_recv = rx.recv_chunk
+    marker = np.int32(0x12345678)
+    armed = threading.Event()
+    entered = threading.Event()
+    seen: dict[str, Any] = {}
+
+    def recv(buf: Any, *, stop: Any = None) -> int:
+        if not armed.is_set():
+            return real_recv(buf, stop=stop)
+        armed.clear()
+        seen["stop"] = stop
+        entered.set()
+        deadline = time.monotonic() + 5.0
+        while stop is not None and not stop() and time.monotonic() < deadline:
+            time.sleep(0.001)
+        seen["stopped"] = stop is not None and stop()
+        n = len(buf) // 3
+        buf[:n] = marker
+        return n
+
+    def has_marker(data: Any) -> bool:
+        return len(data) > 0 and bool(np.all(data[: len(data) // 3 or 1] == marker))
+
+    ring_writes: list[int] = []
+    real_write = proc._pre_trigger_buf.write
+
+    def write(data: Any) -> None:
+        if has_marker(data):
+            ring_writes.append(len(data))
+        real_write(data)
+
+    queued: list[bool] = []
+    q = proc._chunk_queue
+    real_put, real_put_nowait = q.put, q.put_nowait
+
+    def put(item: Any, *a: Any, **k: Any) -> None:
+        queued.append(has_marker(item[0]))
+        real_put(item, *a, **k)
+
+    def put_nowait(item: Any) -> None:
+        queued.append(has_marker(item[0]))
+        real_put_nowait(item)
+
+    monkeypatch.setattr(rx, "recv_chunk", recv)
+    monkeypatch.setattr(proc._pre_trigger_buf, "write", write)
+    monkeypatch.setattr(q, "put", put)
+    monkeypatch.setattr(q, "put_nowait", put_nowait)
+
+    armed.set()
+    await _wait_for(entered.is_set, 5.0, "the receiver to enter recv_chunk")
+    res = await asyncio.wait_for(proc.retune(F1), 5.0)
+
+    assert seen["stop"] is not None, "the loop passes a stop callable"
+    assert seen["stopped"] is True, "the retune turns stop True during the read"
+    assert res.applied == "radio" and res.error is None
+    assert ring_writes == [proc._chunk_samples // 3]
+    await _wait_for_chunks(proc, 3)
+    assert queued and not any(queued), "the interrupted chunk is not enqueued"
 
 
 async def test_results_switch_frequency_at_boundary(live: StreamingProcessor) -> None:

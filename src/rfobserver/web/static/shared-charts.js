@@ -155,3 +155,23 @@ function renderWaterfallRow(imageData, wfWidth, rowOffset, powers, min, max) {
         imageData.data[idx + 3] = 255;
     }
 }
+
+/**
+ * Index of the row showing time t (epoch seconds): the row whose
+ * [start_epoch, start_epoch + duration_sec) holds t, else the latest row
+ * starting before t (a gap), else the first row. -1 when there are no rows.
+ * Rows are in start order. Used to keep a selected time when a refresh
+ * changes the row grid (raw rows to buckets, or a new bucket size).
+ * @param {Array<{start_epoch: number, duration_sec: number}>} stats
+ * @param {number} t
+ * @returns {number}
+ */
+function rowAtTime(stats, t) {
+    if (!stats || !stats.length) return -1;
+    let lo = 0, hi = stats.length - 1, best = -1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (stats[mid].start_epoch <= t) { best = mid; lo = mid + 1; } else { hi = mid - 1; }
+    }
+    return best < 0 ? 0 : best;
+}

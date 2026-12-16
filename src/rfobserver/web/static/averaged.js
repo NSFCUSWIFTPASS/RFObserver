@@ -1050,7 +1050,10 @@
                 for (let i = 0; i < state.wf.bucketCount; i++) {
                     if (state.wf.stats[i].start_epoch === prevEpoch) { idx = i; break; }
                 }
-                state.selRow = idx >= 0 ? idx : Math.min(state.selRow, state.wf.bucketCount - 1);
+                // The grid can change under the selection (raw rows become
+                // buckets, or the bucket size changes): keep the selected
+                // time, not the row number, which would point elsewhere.
+                state.selRow = idx >= 0 ? idx : rowAtTime(state.wf.stats, prevEpoch);
             } else {
                 state.selRow = Math.min(state.selRow, state.wf.bucketCount - 1);
             }

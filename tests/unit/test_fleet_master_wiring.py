@@ -153,15 +153,18 @@ def test_restart_without_proc_trusts_invocation_id(
     assert client.post("/api/restart").status_code == 202
 
 
-def test_restart_refused_while_armed(
-    settings: AppSettings, monkeypatch: pytest.MonkeyPatch
+def test_restart_allowed_while_armed(
+    settings: AppSettings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """An armed trigger is saved to .env (TRIGGER_CONTINUOUS) and re-armed at
+    start, so a restart loses nothing; refusing would block every armed sensor."""
+    from rfobserver.web.routes import api
+
     monkeypatch.setenv("INVOCATION_ID", "abc")
+    monkeypatch.setattr(api, "_PROC_CGROUP", tmp_path / "no-proc" / "cgroup")
     client, request_restart = _restart_app(settings, recording="armed")
-    resp = client.post("/api/restart")
-    assert resp.status_code == 409
-    assert "armed" in resp.json()["detail"]
-    request_restart.assert_not_called()
+    assert client.post("/api/restart").status_code == 202
+    request_restart.assert_called_once()
 
 
 def test_restart_refused_while_recording(

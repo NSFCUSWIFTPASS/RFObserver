@@ -300,10 +300,8 @@ async def restart(request: Request) -> dict[str, Any]:
         raise HTTPException(
             status_code=409, detail="a recording is in progress; stop it before restarting"
         )
-    if recording == "armed":
-        raise HTTPException(
-            status_code=409, detail="the recording trigger is armed; disarm it before restarting"
-        )
+    # An armed trigger is not refused: it is saved to .env (TRIGGER_CONTINUOUS)
+    # and re-armed at start, so a restart loses nothing.
     request_restart = getattr(state, "request_restart", None)
     if request_restart is None:
         raise HTTPException(

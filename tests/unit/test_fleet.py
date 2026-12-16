@@ -652,11 +652,32 @@ def test_set_self_logs_the_demoted_entry(tmp_path: Path, caplog: pytest.LogCaptu
     reg = Registry(tmp_path / "fleet.json")
     reg.set_self("old-host", "127.0.0.1", 8080)
     with caplog.at_level("INFO", logger="rfobserver.fleet.registry"):
-        reg.set_self("new-host", "127.0.0.1", 8080)
+        reg.set_self("new-host", "127.0.0.1", 9000)
     assert any(
         "old-host" in m and "127.0.0.1:8080" in m and "demoted to manual" in m
         for m in caplog.messages
     )
+
+
+def test_set_self_after_a_rename_replaces_the_old_self(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The master's hostname changed: same address and port, new id. The old
+    # entry is the same sensor, so it goes and the new id takes its slot.
+    reg = Registry(tmp_path / "fleet.json")
+    reg.add("a", "10.0.0.1", 80, source="manual")
+    reg.set_self("old-host", "127.0.0.1", 8080)
+    reg.add("b", "10.0.0.2", 80, source="manual")
+    with caplog.at_level("INFO", logger="rfobserver.fleet.registry"):
+        s = reg.set_self("new-host", "127.0.0.1", 8080)
+    assert (s.id, s.slot, s.source) == ("new-host", 1, "self")
+    assert reg.get("old-host") is None
+    assert [(x.id, x.slot) for x in Registry(tmp_path / "fleet.json").all()] == [
+        ("a", 0),
+        ("new-host", 1),
+        ("b", 2),
+    ]
+    assert any("old-host" in m and "replaced by new-host" in m for m in caplog.messages)
 
 
 def test_self_link_uses_browser_host(self_client: TestClient, fake: FakeSensors) -> None:

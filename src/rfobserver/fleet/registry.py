@@ -206,21 +206,37 @@ class Registry:
     def set_self(self, sensor_id: str, address: str, port: int) -> Sensor:
         """Pin the master's own sensor. An entry with this id (from an older
         state dir, found on mDNS or added by hand) keeps its slot and colour;
-        any other ``self`` entry becomes ``manual``."""
+        any other ``self`` entry becomes ``manual``, except one at the same
+        address and port (the master's hostname changed): that one is the
+        same sensor, so it is dropped and a new id takes over its slot."""
         with self._lock:
-            for other in self._sensors.values():
-                if other.source == "self" and other.id != sensor_id:
-                    other.source = "manual"
+            inherited_slot: int | None = None
+            for other in list(self._sensors.values()):
+                if other.source != "self" or other.id == sensor_id:
+                    continue
+                if (other.address, other.port) == (address, port):
+                    del self._sensors[other.id]
+                    inherited_slot = other.slot
                     logger.info(
-                        "Fleet: %s (at %s:%d) is no longer this master's own sensor;"
-                        " demoted to manual",
+                        "Fleet: %s (at %s:%d) is this master's own sensor under its old"
+                        " name; replaced by %s",
                         other.id,
                         other.address,
                         other.port,
+                        sensor_id,
                     )
+                    continue
+                other.source = "manual"
+                logger.info(
+                    "Fleet: %s (at %s:%d) is no longer this master's own sensor; demoted to manual",
+                    other.id,
+                    other.address,
+                    other.port,
+                )
             s = self._sensors.get(sensor_id)
             if s is None:
-                s = Sensor(sensor_id, address, port, slot=self._next_slot_locked())
+                slot = inherited_slot if inherited_slot is not None else self._next_slot_locked()
+                s = Sensor(sensor_id, address, port, slot=slot)
                 self._sensors[sensor_id] = s
             s.address, s.port, s.source, s.alt_addresses = address, port, "self", []
             self._save_locked()

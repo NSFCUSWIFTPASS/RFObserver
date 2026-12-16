@@ -379,6 +379,11 @@ class AppSettings(BaseSettings):
     # Only bursts one of these attribution decoders recognised are sent (names
     # as in ATTRIBUTION_DECODERS); every other burst is left out.
     ZMS_ANNOTATION_DECODERS: str = "silverspring,rfid"
+    # When set, each annotation asks OpenZMS to also store it as a time-series
+    # Value of this metric (its schema picks the fields, by name, from the
+    # annotation's value). A field the schema requires that a burst lacks
+    # fails the whole batch, so require only fields every burst has.
+    ZMS_ANNOTATION_METRIC_ID: str | None = None
 
     # rf-db (optional): every averaged window's stats go to the Grafana
     # Postgres on node1.

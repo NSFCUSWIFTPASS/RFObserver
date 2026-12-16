@@ -13,6 +13,7 @@ from rfobserver.config import AppSettings
 from rfobserver.models import BurstFingerprint
 from rfobserver.pipeline.attribution import AttributionItem, AttributionResult
 from rfobserver.zms.annotations import (
+    BURST_METRIC_SCHEMA,
     AnnotationSender,
     attribution_object,
     burst_annotation,
@@ -361,3 +362,47 @@ async def test_a_window_at_another_tuning_does_not_take_the_burst():
     _decoded(s, 1)
     await _flush(s, clock)
     assert post.calls == [] and s.status()["pending"] == 1
+
+
+# -- time-series metric target --
+
+
+def test_an_annotation_has_no_metric_target_by_default():
+    att = attribution_object(enabled=False, decoders=None, status="disabled")
+    assert "metrics" not in burst_annotation(_burst(1), att)
+
+
+def test_a_metric_id_adds_one_metric_target():
+    att = attribution_object(enabled=False, decoders=None, status="disabled")
+    ann = burst_annotation(_burst(1), att, metric_id="m-1")
+    assert ann["metrics"] == [{"metric_id": "m-1"}]
+
+
+async def test_the_sender_targets_the_configured_metric_read_at_each_flush():
+    s, post, clock = _sender(ZMS_ANNOTATION_METRIC_ID="m-1")
+    w = s.window_closed(T0, 1.0, CENTER)
+    s.window_result(w, _accepted())
+    _decoded(s, 1)
+    await _flush(s, clock)
+    s._s.ZMS_ANNOTATION_METRIC_ID = None
+    _decoded(s, 2)
+    await _flush(s, clock)
+    first, second = (anns[0] for _, anns in post.calls)
+    assert first["metrics"] == [{"metric_id": "m-1"}]
+    assert "metrics" not in second
+
+
+def test_every_metric_property_is_in_a_decoded_bursts_value():
+    """The metric's required fields are always there, and every property can
+    be found where OpenZMS's generic mapper looks (value, depth first)."""
+    att = attribution_object(
+        enabled=True,
+        decoders=DECODERS,
+        status="decoded",
+        result=_result("b1", "decoded", "SilverSpring-Mesh"),
+    )
+    value = burst_annotation(_burst(1), att)["value"]
+    found = {**value, **value["attribution"]}
+    for prop in BURST_METRIC_SCHEMA["properties"]:
+        assert found.get(prop) is not None, prop
+    assert set(BURST_METRIC_SCHEMA["required"]) <= set(value)

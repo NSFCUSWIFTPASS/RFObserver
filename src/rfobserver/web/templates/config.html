@@ -579,6 +579,11 @@
                     </ul>
                     <span style="font-size: 10px; opacity: 0.6; margin-top: 4px; display: block;">Other bursts are not sent. Applies to the next burst.</span>
                 </div>
+                <div class="form-group">
+                    <label for="zms-annotation-metric-id" title="OpenZMS metric each annotation is also stored under as a time-series value">Annotation Metric ID</label>
+                    <input type="text" id="zms-annotation-metric-id" name="zms_annotation_metric_id" value="{{ settings.ZMS_ANNOTATION_METRIC_ID or '' }}" placeholder="Off">
+                    <span style="font-size: 10px; opacity: 0.6; margin-top: 2px; display: block;">Also store each burst as a time-series value of this metric. Empty turns it off.</span>
+                </div>
             </div>
         </div>
     </div>

@@ -390,6 +390,20 @@ class TestConfigApply:
         assert resp.status_code == 400 and "bogus" in resp.json()["detail"]
         assert settings.ZMS_ANNOTATION_DECODERS == "ssm,rfid"
 
+    def test_apply_annotation_metric_id_is_live_and_empty_clears_it(
+        self, client_with_processor, monkeypatch, tmp_path
+    ):
+        monkeypatch.chdir(tmp_path)  # the apply writes .env in the working directory
+        client, settings, processor = client_with_processor
+        assert settings.ZMS_ANNOTATION_METRIC_ID is None
+        resp = client.post("/config/apply", json={"zms_annotation_metric_id": " m-1 "})
+        assert resp.status_code == 200
+        assert settings.ZMS_ANNOTATION_METRIC_ID == "m-1"
+        processor.reconfigure.assert_not_called()  # the sender reads it per batch
+        resp = client.post("/config/apply", json={"zms_annotation_metric_id": ""})
+        assert resp.status_code == 200
+        assert settings.ZMS_ANNOTATION_METRIC_ID is None
+
     def test_apply_interference_threshold_is_live_and_clearable(
         self, client_with_processor, monkeypatch, tmp_path
     ):

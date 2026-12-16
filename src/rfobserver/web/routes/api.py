@@ -251,18 +251,40 @@ def _page_url(request: Request, port: int) -> str:
     return f"{request.url.scheme}://{host}{'' if port == 80 else f':{port}'}/"
 
 
+_PROC_CGROUP = Path("/proc/self/cgroup")
+
+
+def _under_systemd_service() -> bool:
+    """True when systemd runs this process as a service, so it restarts it.
+
+    ``INVOCATION_ID`` alone is inherited by anything started from a service
+    (a shell in a unit, ``systemd-run --scope``), so where /proc exists the
+    last line of ``/proc/self/cgroup`` must also end in ``.service``.
+    """
+    if "INVOCATION_ID" not in os.environ:
+        return False
+    try:
+        lines = _PROC_CGROUP.read_text().strip().splitlines()
+    except FileNotFoundError:
+        return True  # no /proc (not Linux): INVOCATION_ID is all there is
+    except OSError:
+        return False
+    return bool(lines) and lines[-1].rstrip().endswith(".service")
+
+
 @router.post("/restart", status_code=202)
 async def restart(request: Request) -> dict[str, Any]:
     """Stop the pipeline cleanly and exit with RESTART_EXIT_CODE so systemd
     starts it again, picking up the FLEET_* settings.
 
     409 with the reason when not under systemd (nothing would restart it),
-    while a replay is active or while a recording is in progress. The answer
+    while a replay is active, while a recording is in progress or while the
+    trigger is armed (the arm is held in memory and a restart would lose it). The answer
     carries where to go once it is back: the fleet page when the fleet is on,
     and the sensor page at the port the restart will use (it moves from 80 to
     8080 when the fleet takes 80).
     """
-    if "INVOCATION_ID" not in os.environ:
+    if not _under_systemd_service():
         raise HTTPException(status_code=409, detail="not running under systemd; restart it by hand")
     state = request.app.state
     supervisor = getattr(state, "supervisor", None)
@@ -277,6 +299,10 @@ async def restart(request: Request) -> dict[str, Any]:
     if recording in ("recording", "finalizing"):
         raise HTTPException(
             status_code=409, detail="a recording is in progress; stop it before restarting"
+        )
+    if recording == "armed":
+        raise HTTPException(
+            status_code=409, detail="the recording trigger is armed; disarm it before restarting"
         )
     request_restart = getattr(state, "request_restart", None)
     if request_restart is None:

@@ -295,6 +295,26 @@ async def apply_config(request: Request, background_tasks: BackgroundTasks) -> d
                     f"({_fmt_hz(lo)}-{_fmt_hz(hi)} Hz)",
                 )
 
+    # Refuse a fleet port the next start would refuse (it clashes with the
+    # sensor page), before anything is mutated or persisted.
+    if "fleet_enabled" in body or "fleet_port" in body:
+        try:
+            fleet_on = (
+                _to_bool(body["fleet_enabled"])
+                if "fleet_enabled" in body
+                else bool(settings.FLEET_ENABLED)
+            )
+            fleet_port = int(body["fleet_port"]) if "fleet_port" in body else settings.FLEET_PORT
+        except (ValueError, TypeError):
+            fleet_on = False  # the main loop raises the per-field "invalid value" error
+            fleet_port = settings.FLEET_PORT
+        if fleet_on:
+            from rfobserver.pipeline.fleet_child import fleet_ports
+
+            _, refusal = fleet_ports(settings.WEB_PORT, fleet_port)
+            if refusal is not None:
+                raise HTTPException(status_code=400, detail=refusal)
+
     old_start = settings.FREQUENCY_START
     old_end = settings.FREQUENCY_END
     old_step = settings.FREQUENCY_STEP

@@ -77,6 +77,17 @@ def test_health_fleet_down_is_not_degraded(settings: AppSettings) -> None:
 # -- restart -----------------------------------------------------------------
 
 
+@pytest.fixture(autouse=True)
+def _service_cgroup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Restart tests run as if in a systemd service's cgroup unless they say otherwise."""
+    from rfobserver.web.routes import api
+
+    cgroup = tmp_path / "cgroup"
+    cgroup.write_text("0::/system.slice/rfobserver.service\n")
+    monkeypatch.setattr(api, "_PROC_CGROUP", cgroup)
+    return cgroup
+
+
 def _restart_app(
     settings: AppSettings, *, replay: Any = None, recording: str = "idle"
 ) -> tuple[TestClient, MagicMock]:
@@ -101,6 +112,55 @@ def test_restart_refused_outside_systemd(
     resp = client.post("/api/restart")
     assert resp.status_code == 409
     assert "systemd" in resp.json()["detail"]
+    request_restart.assert_not_called()
+
+
+def test_restart_refused_outside_a_service_cgroup(
+    settings: AppSettings, monkeypatch: pytest.MonkeyPatch, _service_cgroup: Path
+) -> None:
+    # INVOCATION_ID leaks into anything started from a unit; a shell or a
+    # transient scope is not a service systemd would restart.
+    monkeypatch.setenv("INVOCATION_ID", "abc")
+    for line in ("0::/user.slice/user-1000.slice/session-3.scope", ""):
+        _service_cgroup.write_text(line + "\n")
+        client, request_restart = _restart_app(settings)
+        resp = client.post("/api/restart")
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == "not running under systemd; restart it by hand"
+        request_restart.assert_not_called()
+
+
+def test_restart_ok_in_a_service_cgroup_v1(
+    settings: AppSettings, monkeypatch: pytest.MonkeyPatch, _service_cgroup: Path
+) -> None:
+    monkeypatch.setenv("INVOCATION_ID", "abc")
+    _service_cgroup.write_text(
+        "12:pids:/system.slice/rfobserver.service\n1:name=systemd:/system.slice/rfobserver.service\n"
+    )
+    client, request_restart = _restart_app(settings)
+    assert client.post("/api/restart").status_code == 202
+    request_restart.assert_called_once_with()
+
+
+def test_restart_without_proc_trusts_invocation_id(
+    settings: AppSettings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from rfobserver.web.routes import api
+
+    monkeypatch.setenv("INVOCATION_ID", "abc")
+    monkeypatch.setattr(api, "_PROC_CGROUP", tmp_path / "no-proc" / "cgroup")
+    client, request_restart = _restart_app(settings)
+    assert client.post("/api/restart").status_code == 202
+
+
+def test_restart_refused_while_armed(
+    settings: AppSettings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("INVOCATION_ID", "abc")
+    client, request_restart = _restart_app(settings, recording="armed")
+    resp = client.post("/api/restart")
+    assert resp.status_code == 409
+    assert "armed" in resp.json()["detail"]
     request_restart.assert_not_called()
 
 

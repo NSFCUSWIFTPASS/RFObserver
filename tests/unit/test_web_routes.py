@@ -556,6 +556,31 @@ class TestConfigApply:
         assert settings.FLEET_PORT == 80
         assert not (tmp_path / ".env").exists()
 
+    def test_apply_fleet_port_clashing_with_the_sensor_page_is_rejected(
+        self, client_with_processor, monkeypatch, tmp_path
+    ):
+        monkeypatch.chdir(tmp_path)
+        client, settings, _ = client_with_processor
+        settings.WEB_PORT = 8080
+        resp = client.post("/config/apply", json={"fleet_enabled": True, "fleet_port": "8080"})
+        assert resp.status_code == 400
+        assert "same as the sensor web port 8080" in resp.json()["detail"]
+        assert (settings.FLEET_ENABLED, settings.FLEET_PORT) == (False, 80)
+        assert not (tmp_path / ".env").exists()
+
+        # Turning it on with only the port already stored clashes too.
+        settings.FLEET_PORT = 8080
+        resp = client.post("/config/apply", json={"fleet_enabled": True})
+        assert resp.status_code == 400
+        assert settings.FLEET_ENABLED is False
+
+        # Off, the port is just stored; on 80 the sensor page moves aside.
+        resp = client.post("/config/apply", json={"fleet_enabled": False, "fleet_port": "8080"})
+        assert resp.status_code == 200
+        settings.WEB_PORT = 80
+        resp = client.post("/config/apply", json={"fleet_enabled": True, "fleet_port": "80"})
+        assert resp.status_code == 200
+
     def test_config_page_has_the_fleet_group(self, client_with_processor):
         client, _, _ = client_with_processor
         html = client.get("/config").text

@@ -52,7 +52,9 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        # AWS public mirror of the Docker Hub official image: needs no Docker Hub
+        # login (Docker Hub rejected the runners' login on 2026-12-16).
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_PASSWORD: postgres
         ports:

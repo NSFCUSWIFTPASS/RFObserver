@@ -146,6 +146,7 @@
         wf: null,        // parseWaterfall result: {bucketCount, numBins, meta, rows, stats, freqs}
         stats: null,     // /api/averaged/stats JSON
         burstCounts: null, // /api/detections/counts JSON; {missing: true} on a sensor without it
+        countsAtMs: null,  // when burstCounts was fetched (live polls refetch every COUNTS_POLL_MS)
         iqCaptures: [],  // IQ capture spans overlapping the range (availability highlights)
         iqBands: [],     // pixel rects of the drawn highlights, for click/hover hit-testing
         showIq: true,    // the IQ highlights switch on the power chart (remembered per browser)
@@ -966,12 +967,17 @@
                 if (plan.bucketSec !== null) rangeParams.set("bucket_sec", String(plan.bucketSec));
             }
             const startedAt = performance.now();
+            // Counts cover the whole range: a live tail poll refetches them
+            // only every COUNTS_POLL_MS and otherwise keeps the ones it has.
+            const fetchCounts = countsDue(!!plan, state.countsAtMs, Date.now());
             let wfResp, statsResp, countsResp, iqResp;
             try {
                 [wfResp, statsResp, countsResp, iqResp] = await Promise.all([
                     tagged("waterfall", API + "/api/averaged/waterfall?" + rangeParams.toString(), abort.signal),
                     tagged("stats", API + "/api/averaged/stats?" + rangeParams.toString(), abort.signal),
-                    tagged("counts", API + "/api/detections/counts?" + params.toString(), abort.signal),
+                    fetchCounts
+                        ? tagged("counts", API + "/api/detections/counts?" + params.toString(), abort.signal)
+                        : Promise.resolve(null),
                     tagged("iq-captures", API + "/api/iq-captures?" + params.toString(), abort.signal),
                 ]);
             } catch (err) {
@@ -998,7 +1004,7 @@
             let wf = parseWaterfall(buf);
             let statsJson = statsResp.ok ? await statsResp.json() : null;
             if (seq !== state.loadSeq) return;
-            const counts = await readCounts(countsResp);
+            const counts = fetchCounts ? await readCounts(countsResp) : null;
             if (seq !== state.loadSeq) return;
             const iqList = iqResp && iqResp.ok ? (await iqResp.json()).captures : [];
             if (seq !== state.loadSeq) return;
@@ -1018,7 +1024,11 @@
             }
             state.wf = wf;
             state.stats = statsJson;
-            state.burstCounts = counts;
+            // A failed refetch on a live poll keeps the counts already shown.
+            if (fetchCounts && (counts || !plan)) {
+                state.burstCounts = counts;
+                state.countsAtMs = Date.now();
+            }
             state.iqCaptures = iqList || [];
             const slider = $("avg-slider");
             slider.min = "0";
@@ -1273,6 +1283,7 @@
             state.wf = Object.assign({}, e.wf, { rows: rows });
             state.stats = e.stats;
             state.burstCounts = e.burstCounts || null;
+            state.countsAtMs = null;
             state.iqCaptures = e.iqCaptures || [];
             state.inc = { key: incKey(), fullAtMs: e.fullAtMs };
             state.untilMs = Date.now();
@@ -1858,6 +1869,17 @@
             const y = (H / 5) * i;
             ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
         }
+        // Hours before counted_since were too many to scan (see the
+        // endpoint): shade them so a gap there does not read as "no bursts".
+        if (c.counted_since != null && c.counted_since * 1000 > state.sinceMs) {
+            const xc = Math.min(W, X(c.counted_since * 1000));
+            ctx.fillStyle = "rgba(255,255,255,0.04)";
+            ctx.fillRect(0, 0, xc, H);
+            ctx.fillStyle = "rgba(255,255,255,0.4)";
+            ctx.font = "11px -apple-system, sans-serif";
+            ctx.textAlign = "center";
+            if (xc > 140) ctx.fillText("Not counted", xc / 2, H / 2);
+        }
         const bms = c.bucket_sec * 1000;
         for (const b of stacks.buckets) {
             const x0 = X(b.t * 1000);
@@ -2423,21 +2445,30 @@
             if (!e.tuning) e.tuning = latestTuning(cfg);
             const qs = rangeParams(e.tuning, since, until).toString();
             const base = sensorBase(s.id);
+            // Counts at most every COUNTS_POLL_MS per sensor, as on a live poll.
+            const kept = e.data && e.data.key === key ? e.data : null;
+            const fetchCounts = countsDue(!!kept, kept ? kept.countsAtMs : null, now);
             try {
                 const rs = await Promise.all([
                     fetch(base + "/api/averaged/waterfall?" + qs),
                     fetch(base + "/api/averaged/stats?" + qs),
-                    fetch(base + "/api/detections/counts?" + qs),
+                    fetchCounts ? fetch(base + "/api/detections/counts?" + qs) : Promise.resolve(null),
                     fetch(base + "/api/iq-captures?" + qs),
                 ]);
                 if (!rs[0].ok) return;
                 const wf = parseWaterfall(await rs[0].arrayBuffer());
                 const stats = rs[1].ok ? await rs[1].json() : null;
-                const counts = await readCounts(rs[2]);
+                let counts = fetchCounts ? await readCounts(rs[2]) : null;
+                let countsAtMs = fetchCounts ? Date.now() : null;
+                if (kept && (!fetchCounts || !counts)) {
+                    counts = kept.burstCounts;
+                    countsAtMs = kept.countsAtMs;
+                }
                 const iq = rs[3].ok ? (await rs[3].json()).captures : [];
                 // Shown meanwhile (its own load is fresher), or a new range.
                 if (s.id === FLEET.selected || rangeKey() !== key) return;
-                e.data = { key: key, wf: wf, stats: stats, burstCounts: counts, iqCaptures: iq || [] };
+                e.data = { key: key, wf: wf, stats: stats, burstCounts: counts, countsAtMs: countsAtMs,
+                    iqCaptures: iq || [] };
             } catch (_) { /* the next round retries */ }
         }));
     }
@@ -2447,6 +2478,7 @@
         state.wf = d.wf;
         state.stats = d.stats;
         state.burstCounts = d.burstCounts;
+        state.countsAtMs = null;
         state.iqCaptures = d.iqCaptures;
         state.followLatest = true;
         const slider = $("avg-slider");
@@ -2467,6 +2499,7 @@
         state.wf = null;
         state.stats = null;
         state.burstCounts = null;
+        state.countsAtMs = null;
         state.iqCaptures = [];
         const c = $("avg-wf");
         const ctx = c.getContext("2d");

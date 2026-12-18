@@ -1978,6 +1978,12 @@ async def detections_hourly(
 # scanning millions of detection rows.
 COUNT_BUCKETS = (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 3600, 7200, 10800, 21600, 43200, 86400)
 _COUNT_MAX_BUCKETS = 600
+# Hours before the sensor began its hourly rollup are counted from the
+# detection rows, but only the last 4 days of them: at HCRO rates (about
+# 0.5 M rows a day) a longer scan takes seconds on a Jetson, past the fleet
+# proxy's timeout. Fine buckets (under 1 h) only come with ranges under
+# about 4.2 days, so they stay within the same bound.
+COUNT_SCAN_MAX_SEC = 4 * 86400
 
 
 def pick_count_bucket(span_sec: float) -> int:
@@ -1998,6 +2004,8 @@ async def detections_counts(
     out. Buckets of an hour or more read the detection_hours rollup (hours
     before the sensor began counting are scanned); shorter ones count the
     detection rows. Empty buckets are omitted; ``models`` is ordered by total.
+    ``counted_since`` is where the counts start: the range's start, or later
+    when hours before the rollup were too many to scan (COUNT_SCAN_MAX_SEC).
     """
     from rfobserver.storage.database import DET_HOURS_SINCE_KEY
 
@@ -2022,7 +2030,8 @@ async def detections_counts(
         b[model] = b.get(model, 0) + n
 
     covered: int | None = None
-    async with request.app.state.stats_sem:
+    counted_since = lo
+    async with request.app.state.counts_sem:
         if await request.is_disconnected():
             return Response(status_code=499)
         if bucket >= 3600:
@@ -2030,8 +2039,10 @@ async def detections_counts(
             for hour, model, _tried, n in rows:
                 add(hour, model, n)
             scan_hi = hi if covered is None else min(hi, covered)
+            scan_lo = max(lo, scan_hi - COUNT_SCAN_MAX_SEC)
             if lo < scan_hi:
-                for hour, model, _tried, n in await db.count_detections_by_hour(lo, scan_hi):
+                counted_since = scan_lo
+                for hour, model, _tried, n in await db.count_detections_by_hour(scan_lo, scan_hi):
                     add(hour, model, n)
         else:
             for t, model, n in await db.count_detections_by_bucket(lo, hi, bucket):
@@ -2048,6 +2059,7 @@ async def detections_counts(
     return {
         "bucket_sec": bucket,
         "covered_since": covered,
+        "counted_since": counted_since,
         "buckets": buckets,
         "models": sorted(totals, key=lambda m: (-totals[m], m)),
     }

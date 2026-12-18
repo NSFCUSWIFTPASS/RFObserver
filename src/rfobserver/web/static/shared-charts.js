@@ -217,3 +217,15 @@ function burstStacks(counts) {
     });
     return { buckets: buckets, max: max, models: models };
 }
+
+// How often a live Dashboard refetches its burst counts. The counts cover the
+// whole range (they cannot be tailed like the stats), so a 2 s poll refetching
+// them would rescan up to millions of rows every time.
+var COUNTS_POLL_MS = 30000;
+
+// Whether this load should fetch the counts: always on a full load; on a live
+// tail poll only when there are none yet or they are COUNTS_POLL_MS old.
+function countsDue(isTail, lastAtMs, nowMs) {
+    if (!isTail || lastAtMs == null) return true;
+    return nowMs - lastAtMs >= COUNTS_POLL_MS;
+}

@@ -128,6 +128,9 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     # is dropped instead of run: abandoned polls once backed a sensor's reader
     # up by hours (docs/debugging/2026-11-16_web-read-backlog-wal-pin.md).
     app.state.lists_sem = asyncio.Semaphore(1)
+    # The Dashboard's burst counts (/api/detections/counts): their own gate, so
+    # a long count never holds up the stats the power chart polls.
+    app.state.counts_sem = asyncio.Semaphore(1)
 
     if STATIC_DIR.exists():
         app.mount("/static", _RevalidatedStaticFiles(directory=str(STATIC_DIR)), name="static")

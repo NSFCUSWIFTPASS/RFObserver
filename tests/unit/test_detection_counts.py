@@ -122,3 +122,59 @@ async def test_counts_route_scans_hours_before_coverage(db):
 async def test_counts_route_rejects_bad_range(db):
     r = await _counts(db, H0, H0)
     assert r.status_code == 400
+
+
+async def test_counts_route_does_not_wait_on_the_stats_lock(db):
+    """Counts run under their own lock: a slow count must not hold up the
+    power chart's stats (and a held stats lock must not hold up counts)."""
+    import asyncio
+
+    import httpx
+
+    from rfobserver.config import AppSettings
+    from rfobserver.web.app import create_app
+
+    app = create_app(AppSettings(_env_file=None))
+    app.state.database = db
+    await _add(db, "a", H0 + timedelta(seconds=1))
+    transport = httpx.ASGITransport(app=app)
+    async with (
+        httpx.AsyncClient(transport=transport, base_url="http://test") as client,
+        app.state.stats_sem,
+    ):
+        r = await asyncio.wait_for(
+            client.get(
+                "/api/detections/counts",
+                params={
+                    "since": H0.isoformat(),
+                    "until": (H0 + timedelta(seconds=60)).isoformat(),
+                },
+            ),
+            timeout=5,
+        )
+    assert r.status_code == 200
+
+
+async def test_counts_route_caps_the_scan_before_coverage(db):
+    """Hours before the sensor began its hourly rollup are scanned, but only
+    the last COUNT_SCAN_MAX_SEC of them; counted_since says where counts start."""
+    from rfobserver.storage.database import DET_HOURS_DONE_KEY, DET_HOURS_SINCE_KEY
+    from rfobserver.web.routes.api import COUNT_SCAN_MAX_SEC
+
+    covered = T0 + 10 * 86400
+    await db.set_config(DET_HOURS_SINCE_KEY, str(covered))
+    await db.set_config(DET_HOURS_DONE_KEY, str(covered))
+    await _add(db, "old", H0 + timedelta(hours=1), model="Old")  # 10 days before coverage
+    await _add(db, "near", H0 + timedelta(days=9), model="Near")  # 1 day before coverage
+    end = datetime.fromtimestamp(covered, UTC) + timedelta(seconds=7200)
+    r = await _counts(db, end - timedelta(days=30), end)
+    body = r.json()
+    seen = {m for b in body["buckets"] for m in b["models"]}
+    assert seen == {"Near"}
+    assert body["counted_since"] == covered - COUNT_SCAN_MAX_SEC
+
+
+async def test_counts_route_full_range_has_counted_since_at_its_start(db):
+    await _add(db, "a", H0 + timedelta(seconds=1))
+    r = await _counts(db, H0, H0 + timedelta(seconds=120))
+    assert r.json()["counted_since"] == T0

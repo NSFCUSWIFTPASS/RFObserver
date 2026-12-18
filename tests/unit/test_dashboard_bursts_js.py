@@ -51,3 +51,12 @@ def test_colour_is_stable_and_fixed_for_known():
     assert _js('burstColour("RFID-Reader")') == "#3987e5"
     assert _js('burstColour("")') == "#6b6f7a"
     assert _js('burstColour("foo")') == _js('burstColour("foo")')
+
+
+def test_counts_refetch_waits_on_live_polls():
+    # A full load always fetches; a live tail poll only once the counts are
+    # COUNTS_POLL_MS old (or there are none yet).
+    assert _js("countsDue(false, 1000, 1500)") is True
+    assert _js("countsDue(true, 1000, 1000 + COUNTS_POLL_MS - 1)") is False
+    assert _js("countsDue(true, 1000, 1000 + COUNTS_POLL_MS)") is True
+    assert _js("countsDue(true, null, 5)") is True

@@ -217,3 +217,28 @@ async def test_without_a_device_clock_wall_jumps_are_not_breaks(db):
     await det.stop()
     assert det.stats["breaks"] == 0
     assert len(await _rows(db)) == 1
+
+
+async def test_a_short_sample_loss_is_a_break(db):
+    """Samples lost in an overflow (here 1 ms, under the clock check's 5 ms)
+    shift the stream clock against the UE's grid: the receiver's gap log
+    makes it a break."""
+    loss_pos = round(2.5 / ROW) * round(ROW * RATE)
+    lost = round(0.001 * RATE)
+    # Stream time runs 1 ms behind true time after the loss.
+    pulses = [p if p < 2.5 else p - 0.001 for p in GRID_320]
+    det = CellDetector(
+        db,
+        rise_db=6.0,
+        tol_ms=0.4,
+        min_pulses=4,
+        segment_s=600.0,
+        meta=_meta,
+        lost=lambda a, b: lost if a <= loss_pos < b else 0,
+    )
+    for r in _chunks(5.0, pulses):
+        if r.chunk_start >= loss_pos:
+            r.capture_time += 0.001
+        det.on_result(r, ROW)
+    await det.stop()
+    assert det.stats["breaks"] == 1

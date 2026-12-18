@@ -186,3 +186,68 @@ def test_hour_long_train_is_written_in_segments():
     for a, b in zip(out, out[1:], strict=False):
         assert b.start_s > a.end_s and b.start_s - a.end_s < 0.33
     assert abs(sum(len(t.pulses) for t in out) - 11250) <= 1
+
+
+# -- review fixes --
+
+
+def test_hour_long_train_with_clock_drift_is_written_in_segments():
+    """The UE's clock and the sensor's sample clock drift apart by a few ppm:
+    the grid is checked from the last pulse, not the first, so an hour-long
+    train still comes out as one train in 10 min segments."""
+    rng = np.random.default_rng(4)
+    tracker = _tracker(segment_s=600.0)
+    period = 0.320 * (1 + 2e-6)  # 2 ppm
+    times = [i * period + rng.normal(0, 30e-6) for i in range(11250)]
+    out = []
+    k = 0
+    for sec in range(1, 3602):
+        batch = []
+        while k < len(times) and times[k] < sec:
+            batch.append(_p(times[k]))
+            k += 1
+        out += tracker.feed(batch, float(sec))
+    out += tracker.flush()
+    assert [t.segment for t in out] == [0, 1, 2, 3, 4, 5]
+
+
+def test_band_level_step_does_not_blind_the_finder():
+    """A wideband signal switching on lifts every row past the pulse
+    threshold; the floor must follow it, not freeze."""
+    n = int(4.0 / ROW)
+    t = np.arange(n) * ROW
+    levels = np.where(t < 1.0, -100.0, -91.0)
+    starts = np.arange(0.05, 4.0, 0.080)
+    for s in starts:
+        levels[(t >= s) & (t < s + 0.001)] += 17.0
+    pulses = _feed(PulseFinder(rise_db=6.0), levels, ROW)
+    late = [p for p in pulses if p.start_s > 1.6]
+    want = [s for s in starts if s > 1.6]
+    assert len(late) == len(want)
+
+
+def test_long_burst_across_a_chunk_boundary_makes_no_pulse():
+    levels = _flat(5000)
+    levels[955:1005] = -85.0  # 10 ms: 9 ms in the first chunk, 1 ms in the next
+    finder = PulseFinder(rise_db=6.0)
+    out = finder.feed(levels[:1000], 0.0, ROW) + finder.feed(levels[1000:], 1000 * ROW, ROW)
+    assert out == []
+
+
+def test_random_impulses_at_3_per_second_make_no_train():
+    rng = np.random.default_rng(3)
+    times = np.cumsum(rng.exponential(1 / 3.0, size=5400))
+    tracker = _tracker()
+    out = []
+    for t in times:
+        out += tracker.feed([_p(float(t))], float(t) + 0.002)
+    out += tracker.flush()
+    assert out == []
+
+
+def test_row_level_is_the_median_of_the_db_values():
+    """The median commutes with the dB scale: no per-element 10**x needed."""
+    rng = np.random.default_rng(5)
+    grid = -100 + 10 * rng.standard_normal((50, 2047))
+    grid[7] += 4000.0  # past float64's range in linear power
+    np.testing.assert_array_equal(row_levels_db(grid), np.median(grid, axis=1))

@@ -51,12 +51,18 @@ class CellDetector:
         segment_s: float,
         meta: Callable[[], dict[str, Any]],
         check_clock: bool = True,
+        lost: Callable[[int, int], int] | None = None,
     ) -> None:
         self._db = db
         # Lost samples show as the wall clock jumping against the stream clock,
         # but only with a device clock: without one (mock, replay) a chunk's
         # time is host time at arrival, which runs apart every chunk.
         self._check_clock = check_clock
+        # Samples the receiver lost in stream positions [a, b) (its gap log):
+        # any loss shifts the stream clock against the UE's grid, however
+        # short, so it is a break.
+        self._lost = lost
+        self._checked_to: int | None = None
         self._meta = meta
         self._finder = PulseFinder(rise_db)
         self._tracker = TrainTracker(tol_ms=tol_ms, min_pulses=min_pulses, segment_s=segment_s)
@@ -102,8 +108,14 @@ class CellDetector:
         t_stream = int(start) / rate
         offset = float(result.capture_time) - t_stream
         key = (center, rate, float(row_sec))
+        end = int(start) + round(len(result.psd_grid.grid) * row_sec * rate)
+        lost = 0
+        if self._lost is not None and self._checked_to is not None and end > self._checked_to:
+            lost = self._lost(self._checked_to, end)
+        self._checked_to = end
         if (
-            self._key != key
+            lost > 0
+            or self._key != key
             or (self._last_start is not None and int(start) < self._last_start)
             or (
                 self._check_clock

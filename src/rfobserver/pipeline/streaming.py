@@ -1781,8 +1781,14 @@ class StreamingProcessor:
             meta=self._tone_meta,
             # The mock receiver has no device clock (see capture/clock.py).
             check_clock=not s.MOCK_RECEIVER,
+            lost=self._samples_lost,
         )
         logger.info("Cellular UE detector on")
+
+    def _samples_lost(self, a: int, b: int) -> int:
+        """Samples the receiver lost at stream positions [a, b) (its gap log)."""
+        with self._stream_gaps_lock:
+            return sum(lost for pos, lost in self._stream_gaps if a <= pos < b)
 
     async def _stop_cell_detector(self) -> None:
         """Write the trains still open."""

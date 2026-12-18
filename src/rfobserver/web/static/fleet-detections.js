@@ -589,7 +589,7 @@
             ["Duration", Number(d.duration_ms).toFixed(3) + " ms"],
             ["Peak power", Number(d.peak_power_db).toFixed(1) + " dB"],
             ["Burst id", d.burst_id],
-            ["Decode", decoded ? "Decoded by rtl_433" : "rtl_433 ran, nothing decoded"],
+            ["Decode", decodeLabel(rec, decoded)],
             [decoded ? "Decoded at" : "Tried at", rec && rec.at ? fmtTime(rec.at) + " UTC" : null],
             ["Protocol id", d.protocol_id],
         ]));

@@ -207,6 +207,8 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
                 body["tuning"] = proc.tuning_status()
             if proc is not None and hasattr(proc, "tone_detector_status"):
                 body["tone_detector"] = proc.tone_detector_status()
+            if proc is not None and hasattr(proc, "cell_detector_status"):
+                body["cell_detector"] = proc.cell_detector_status()
         hs = high_sensitivity.status(app)
         if hs is not None:
             body["high_sensitivity"] = hs

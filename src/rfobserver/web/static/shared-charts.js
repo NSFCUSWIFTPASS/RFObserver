@@ -185,9 +185,10 @@ const BURST_COLOURS = {
     "SilverSpring-Mesh": "#d95926",
     "SSM": "#199e70",
     "Tone": "#c98500",
+    "Cellular-UE": "#8a63d2",
     "": "#6b6f7a",
 };
-const BURST_PALETTE = ["#d55181", "#8a63d2", "#2fa7b4", "#9bb53b", "#e07b39", "#5b8def", "#c94f4f", "#4fa36b"];
+const BURST_PALETTE = ["#d55181", "#2fa7b4", "#9bb53b", "#e07b39", "#5b8def", "#c94f4f", "#4fa36b"];
 
 function burstColour(model) {
     if (Object.prototype.hasOwnProperty.call(BURST_COLOURS, model)) return BURST_COLOURS[model];
@@ -228,4 +229,18 @@ var COUNTS_POLL_MS = 30000;
 function countsDue(isTail, lastAtMs, nowMs) {
     if (!isTail || lastAtMs == null) return true;
     return nowMs - lastAtMs >= COUNTS_POLL_MS;
+}
+
+// What decoded a detection, from its attribution record's source: the
+// detectors that write their own rows name themselves; everything else came
+// through rtl_433. Used by the Detections pages' detail dialog.
+const DECODE_SOURCES = {
+    "cell-drx": "Cellular UE (LTE/NR DRX timing)",
+    "tone_detector": "Tone detector",
+};
+
+function decodeLabel(rec, decoded) {
+    if (!decoded) return "rtl_433 ran, nothing decoded";
+    const src = rec && typeof rec === "object" ? rec.source : null;
+    return (src && DECODE_SOURCES[src]) || "Decoded by rtl_433";
 }

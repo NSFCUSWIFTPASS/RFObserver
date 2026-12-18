@@ -272,7 +272,7 @@ def test_dashboard_places_bursts_on_the_capture_clock():
 
 def test_config_page_marks_the_isolation_switches_as_next_start():
     html = _client(None).get("/config").text
-    assert html.count("Applies at next start") == 3  # and the tone detector
+    assert html.count("Applies at next start") == 4  # and the tone and cellular detectors
     assert 'class="sb-seg sb-bursts"' in html
 
 

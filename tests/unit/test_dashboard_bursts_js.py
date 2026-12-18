@@ -60,3 +60,24 @@ def test_counts_refetch_waits_on_live_polls():
     assert _js("countsDue(true, 1000, 1000 + COUNTS_POLL_MS - 1)") is False
     assert _js("countsDue(true, 1000, 1000 + COUNTS_POLL_MS)") is True
     assert _js("countsDue(true, null, 5)") is True
+
+
+def test_cellular_ue_has_its_own_colour():
+    assert _js('burstColour("Cellular-UE")') == "#8a63d2"
+
+
+def test_decode_label_names_the_source():
+    assert _js('decodeLabel({source: "cell-drx"}, true)') == "Cellular UE (LTE/NR DRX timing)"
+    assert _js('decodeLabel({source: "tone_detector"}, true)') == "Tone detector"
+    assert _js("decodeLabel({}, true)") == "Decoded by rtl_433"
+    assert _js("decodeLabel(null, true)") == "Decoded by rtl_433"
+    assert _js("decodeLabel({}, false)") == "rtl_433 ran, nothing decoded"
+
+
+def test_detections_pages_load_the_shared_helpers():
+    templates = STATIC.parent / "templates"
+    for name in ("fleet_detections.html", "detections.html"):
+        html = (templates / name).read_text()
+        shared = html.find('src="/static/shared-charts.js"')
+        assert shared != -1, name
+        assert shared < html.find('src="/static/fleet-detections.js"'), name

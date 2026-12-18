@@ -47,6 +47,7 @@ PROXY_PATHS = (
     "averaged",
     "iq-captures",
     "detections.json",
+    "detections/counts",
     "health",
     "identity",
     "ui-prefs",

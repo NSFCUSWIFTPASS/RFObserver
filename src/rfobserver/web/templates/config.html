@@ -481,6 +481,46 @@
 </div>
 
 <div class="card" style="margin-bottom: 16px;">
+    <div class="card-header">Cellular UE Detector</div>
+    <div class="card-body">
+        <div class="config-form">
+            <div class="form-row" style="align-items: flex-start;">
+                <div class="form-group">
+                    <label class="toggle-label">
+                        <input type="checkbox" id="cell-detector-enabled" name="cell_detector_enabled" {% if settings.CELL_DETECTOR_ENABLED %}checked{% endif %}>
+                        <span class="toggle-text">Cellular UE Detector</span>
+                    </label>
+                    <span style="font-size: 10px; color: var(--text-secondary); margin-top: 2px; display: block;">Applies at next start (turn Sensor Active off and on).</span>
+                    <span style="font-size: 10px; opacity: 0.6; margin-top: 2px; display: block;">Label 1 ms full-band pulses from nearby LTE/NR phones and modems (transmitting outside this band) by their DRX timing. One Cellular-UE detection per train. Needs PSD rows of 0.25 ms or less (26 MS/s and up).</span>
+                </div>
+                <div class="form-group">
+                    <label for="cell-pulse-rise">Pulse Rise (dB)</label>
+                    <input type="number" id="cell-pulse-rise" name="cell_pulse_rise_db" value="{{ settings.CELL_PULSE_RISE_DB }}" step="0.5" min="1">
+                    <span style="font-size: 10px; opacity: 0.6; margin-top: 2px; display: block;">How far the band's median level must rise over its floor for a row to be in a pulse.</span>
+                </div>
+            </div>
+            <div class="form-row">
+                <div class="form-group">
+                    <label for="cell-grid-tol">Grid Tolerance (ms)</label>
+                    <input type="number" id="cell-grid-tol" name="cell_grid_tol_ms" value="{{ settings.CELL_GRID_TOL_MS }}" step="0.1" min="0.1">
+                    <span style="font-size: 10px; opacity: 0.6; margin-top: 2px; display: block;">How far a pulse may sit from its train's DRX grid.</span>
+                </div>
+                <div class="form-group">
+                    <label for="cell-min-pulses">Pulses per Train</label>
+                    <input type="number" id="cell-min-pulses" name="cell_min_pulses" value="{{ settings.CELL_MIN_PULSES }}" step="1" min="3">
+                    <span style="font-size: 10px; opacity: 0.6; margin-top: 2px; display: block;">Pulses on one grid before a train is recorded (twice this on grids under 64 ms).</span>
+                </div>
+                <div class="form-group">
+                    <label for="cell-segment">Segment (s)</label>
+                    <input type="number" id="cell-segment" name="cell_segment_sec" value="{{ settings.CELL_SEGMENT_SEC }}" step="60" min="60">
+                    <span style="font-size: 10px; opacity: 0.6; margin-top: 2px; display: block;">A long train is written in pieces of this length.</span>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="card" style="margin-bottom: 16px;">
     <div class="card-header">
         OpenZMS
         <span style="flex:1;"></span>
@@ -672,7 +712,7 @@
     // absent from FormData, so the entries() loop below cannot see a
     // checked -> unchecked change.
     const boolIds = ['trigger-continuous', 'recording-ram-buffer', 'isolation-enabled', 'attribution-enabled',
-        'burst-detection-enabled', 'tone-detector-enabled', 'zms-annotations-enabled', 'fleet-enabled'];
+        'burst-detection-enabled', 'tone-detector-enabled', 'cell-detector-enabled', 'zms-annotations-enabled', 'fleet-enabled'];
     let initialChecks = {};
     function snapshotChecks() {
         boolIds.forEach(id => {

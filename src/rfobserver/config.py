@@ -254,6 +254,22 @@ class AppSettings(BaseSettings):
     TONE_DETECTOR_FREQS: str = "914850000,915100000"
     TONE_DETECTOR_THRESHOLD_DB: float = 3.0
 
+    # Cellular UE detector: labels out-of-band LTE/NR uplink (a nearby phone or
+    # modem) by its DRX timing. Each uplink report lands as a 1 ms burst of
+    # energy across the whole band; pulses on one DRX grid (TS 36.331 cycles,
+    # within CELL_GRID_TOL_MS) make a train, written as one Cellular-UE
+    # detection (or one per CELL_SEGMENT_SEC of a long train). A pulse is a
+    # PSD row band level (the median over bins) CELL_PULSE_RISE_DB over its
+    # floor, 0.6 to 2.2 ms long; a train needs CELL_MIN_PULSES pulses (twice
+    # that on a grid under 64 ms). Needs PSD rows of 0.25 ms or less (26 MS/s
+    # and up at 2048 bins). Read when the pipeline starts. See
+    # docs/superpowers/specs/2026-12-18-cellular-ue-detector-design.md.
+    CELL_DETECTOR_ENABLED: bool = True
+    CELL_PULSE_RISE_DB: float = 6.0
+    CELL_GRID_TOL_MS: float = 0.4
+    CELL_MIN_PULSES: int = 4
+    CELL_SEGMENT_SEC: float = 600.0
+
     # Recording
     RECORDING_MAX_SEC: float = 30.0  # auto-stop after this duration (0 = no limit)
     RECORDING_RAM_BUFFER: bool = False  # buffer entire capture in RAM, flush on stop

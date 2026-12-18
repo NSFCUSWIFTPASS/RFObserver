@@ -76,6 +76,7 @@ if TYPE_CHECKING:
     from rfobserver.models import BurstFingerprint, IQStatistics, ProcessedDataEnvelope, PSDData
     from rfobserver.pipeline.attribution import AttributionResult, AttributionWorker
     from rfobserver.pipeline.beacon import ProgressBeacon
+    from rfobserver.pipeline.cell_detector import CellDetector
     from rfobserver.pipeline.isolation import IsolationStage
     from rfobserver.pipeline.tone_detector import ToneDetector
     from rfobserver.processing.spectral import PSDGridResult
@@ -767,6 +768,10 @@ class StreamingProcessor:
         self._tone_on = self._tone_wanted()
         self._tone_disabled_reason: str | None = None
         self._tone_detector: ToneDetector | None = None
+        # Cellular UE detector (pipeline/cell_detector.py): out-of-band LTE/NR
+        # uplink pulse trains, written as Cellular-UE detections.
+        self._cell_detector: CellDetector | None = None
+        self._cell_off_reason: str | None = None
         # High-sensitivity mode (pipeline/high_sensitivity.py): an in-memory
         # overlay on the burst threshold and isolation budget, with a tone
         # detector of its own when the routine one is off.
@@ -1168,6 +1173,7 @@ class StreamingProcessor:
 
         self._start_isolation()
         self._start_tone_detector()
+        self._start_cell_detector()
         if not self._replay_mode:
             self._annotation_task = self._loop.create_task(self._annotations.run())
 
@@ -1213,6 +1219,7 @@ class StreamingProcessor:
                     self._annotation_task = None
                 self.high_sensitivity.end_now("stopped")
                 await self._stop_tone_detector()
+                await self._stop_cell_detector()
                 self._recctl_queue.put(None)
                 recctl_thread.join(timeout=5)
                 self._recctl_thread = None
@@ -1753,6 +1760,51 @@ class StreamingProcessor:
                 self._hs_tone_owner = None
                 await self._stop_tone_detector()
                 self._tone_detector = None
+
+    def _start_cell_detector(self) -> None:
+        """Start the cellular UE detector when it is switched on (not in
+        replay: a replay's stream positions are not the original's)."""
+        self._cell_detector = None
+        s = self._settings
+        if not s.CELL_DETECTOR_ENABLED or self._replay_mode:
+            self._cell_off_reason = "replay" if self._replay_mode else "switched off"
+            return
+        self._cell_off_reason = None
+        from rfobserver.pipeline.cell_detector import CellDetector
+
+        self._cell_detector = CellDetector(
+            self._db,
+            rise_db=float(s.CELL_PULSE_RISE_DB),
+            tol_ms=float(s.CELL_GRID_TOL_MS),
+            min_pulses=int(s.CELL_MIN_PULSES),
+            segment_s=float(s.CELL_SEGMENT_SEC),
+            meta=self._tone_meta,
+            # The mock receiver has no device clock (see capture/clock.py).
+            check_clock=not s.MOCK_RECEIVER,
+        )
+        logger.info("Cellular UE detector on")
+
+    async def _stop_cell_detector(self) -> None:
+        """Write the trains still open."""
+        det = self._cell_detector
+        if det is None:
+            return
+        try:
+            await asyncio.wait_for(det.stop(), timeout=_TONE_STOP_TIMEOUT_SEC)
+        except (TimeoutError, asyncio.TimeoutError):  # noqa: UP041
+            logger.warning("Cellular UE detector did not finish writing in time")
+        except Exception:
+            logger.exception("Cellular UE detector stop failed")
+
+    def cell_detector_status(self) -> dict[str, Any]:
+        det = self._cell_detector
+        if det is None:
+            return {"enabled": False, "disabled_reason": self._cell_off_reason, "counts": None}
+        return {
+            "enabled": det.disabled_reason is None,
+            "disabled_reason": det.disabled_reason,
+            "counts": det.stats,
+        }
 
     def _tone_meta(self) -> dict[str, Any]:
         rx_config = getattr(self._receiver, "config", None)
@@ -4499,6 +4551,15 @@ class StreamingProcessor:
                 self._tone_detector.on_result(
                     result, self._slice_samples / self._settings.BANDWIDTH
                 )
+            if self._cell_detector is not None:
+                try:
+                    self._cell_detector.on_result(
+                        result, self._slice_samples / self._settings.BANDWIDTH
+                    )
+                except Exception:
+                    logger.exception("Cellular UE detector failed on a chunk; switched off")
+                    self._cell_detector = None
+                    self._cell_off_reason = "failed on a chunk (see the log)"
             if not accum_powers:
                 first_capture = result.capture_time
             accum_powers.append(new_powers)

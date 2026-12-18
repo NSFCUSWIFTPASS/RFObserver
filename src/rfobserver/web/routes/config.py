@@ -199,6 +199,11 @@ async def apply_config(request: Request, background_tasks: BackgroundTasks) -> d
         "tone_detector_enabled": ("TONE_DETECTOR_ENABLED", _to_bool),
         "tone_detector_threshold_db": ("TONE_DETECTOR_THRESHOLD_DB", float),
         "tone_detector_freqs": ("TONE_DETECTOR_FREQS", str),
+        "cell_detector_enabled": ("CELL_DETECTOR_ENABLED", _to_bool),
+        "cell_pulse_rise_db": ("CELL_PULSE_RISE_DB", float),
+        "cell_grid_tol_ms": ("CELL_GRID_TOL_MS", float),
+        "cell_min_pulses": ("CELL_MIN_PULSES", int),
+        "cell_segment_sec": ("CELL_SEGMENT_SEC", float),
         # Sensor identity + location (all optional — empty input clears)
         "sensor_name": ("SENSOR_NAME", str),
         "latitude": ("LATITUDE", float),

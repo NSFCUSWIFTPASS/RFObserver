@@ -17,10 +17,10 @@
  *   - the page uses the full window width (grafana-style), the title and the
  *     Updated timestamp live in the one-line control bar (no header block)
  *   - charts form a two-column grid: power + waterfall on the left (same
- *     time axis), PSD + kurtosis on the right; kurtosis fills the waterfall
+ *     time axis), PSD + Bursts on the right; Bursts fills the waterfall
  *     row's height
  *   - the waterfall is rotated: time on X, frequency on Y; the selected time
- *     shows as a vertical marker line on the power AND kurtosis charts too
+ *     shows as a vertical marker line on the power AND Bursts charts too
  *   - the power chart draws a single avg trace (no max curve/legend entry)
  *   - grafana-style drag-to-zoom: dragging a band on the power chart zooms
  *     the page to that absolute range (Now off); a plain waterfall click
@@ -246,7 +246,7 @@ async function main() {
 
   // Grafana-style full-width layout: .content is uncapped, the title and the
   // Updated timestamp are in the one-line bar, and the charts form a
-  // two-column grid (power+waterfall left, PSD+kurtosis right).
+  // two-column grid (power+waterfall left, PSD+Bursts right).
   const layout = await page.evaluate(() => {
     const cs = getComputedStyle(document.querySelector(".content"));
     const g = (id) => {
@@ -256,7 +256,7 @@ async function main() {
     return {
       maxWidth: cs.maxWidth,
       wf: g("avg-wf"), stats: g("avg-stats-canvas"),
-      psd: g("avg-psd"), kurt: g("avg-kurt"),
+      psd: g("avg-psd"), bursts: g("avg-bursts"),
       titleInBar: !!document.querySelector(".avg-bar .avg-title"),
       noPageHeader: !document.querySelector(".page-header"),
       updatedInBar: !!document.querySelector(".avg-time #avg-updated"),
@@ -271,10 +271,10 @@ async function main() {
     "waterfall takes the left half column (got " + layout.wf.w + ")");
   assert(Math.abs(layout.stats.w - layout.wf.w) <= 1,
     "power chart and waterfall share the time axis (equal widths)");
-  assert(Math.abs(layout.kurt.w - layout.psd.w) <= 1,
-    "kurtosis and PSD share the right column (equal widths)");
-  assert(layout.kurt.h >= 400,
-    "kurtosis fills the waterfall row height (got " + layout.kurt.h + ")");
+  assert(Math.abs(layout.bursts.w - layout.psd.w) <= 1,
+    "Bursts and PSD share the right column (equal widths)");
+  assert(layout.bursts.h >= 400,
+    "Bursts fills the waterfall row height (got " + layout.bursts.h + ")");
   assert(layout.stats.h >= 170 && layout.psd.h >= 160, "power/PSD charts got taller");
 
   // Polling: the Updated clock must advance on its own. Wait for the change
@@ -338,10 +338,10 @@ async function main() {
   console.log("non-background PSD pixels:", psdHasLine);
   assert(psdHasLine > 0, "PSD chart drew a spectrum");
 
-  // Kurtosis chart drew its trace.
-  const kurtHasLine = await nonDarkPixels(page, "avg-kurt", 26, 26, 46);
-  console.log("non-background kurtosis pixels:", kurtHasLine);
-  assert(kurtHasLine > 0, "kurtosis chart drew a trace");
+  // Bursts chart drew something: bars, or its "No bursts in range" text.
+  const burstsDrawn = await nonDarkPixels(page, "avg-bursts", 26, 26, 46);
+  console.log("non-background Bursts pixels:", burstsDrawn);
+  assert(burstsDrawn > 0, "Bursts chart drew bars or its empty-range message");
 
   // Power chart shows a single avg trace: no max legend entry, no red pixels.
   const legendText = await page.$eval(".avg-grid-power .graph-legend", (el) => el.textContent);
@@ -357,13 +357,13 @@ async function main() {
   });
   assert(redPx === 0, "power chart draws no red (max) trace pixels (got " + redPx + ")");
 
-  // The selection marker shows on the power and kurtosis charts near the
+  // The selection marker shows on the power and Bursts charts near the
   // right edge (follow-latest selects the newest bucket).
   const mStats0 = await markerFrac(page, "avg-stats-canvas");
-  const mKurt0 = await markerFrac(page, "avg-kurt");
-  console.log("marker fractions (initial):", mStats0, mKurt0);
+  const mBursts0 = await markerFrac(page, "avg-bursts");
+  console.log("marker fractions (initial):", mStats0, mBursts0);
   assert(mStats0 > 0.9, "power chart shows the selection marker near now");
-  assert(mKurt0 > 0.9, "kurtosis chart shows the selection marker near now");
+  assert(mBursts0 > 0.9, "Bursts chart shows the selection marker near now");
 
   // Clicking the waterfall at an earlier TIME COLUMN moves the selection
   // (and it sticks across polls); the markers on the other charts follow.
@@ -384,10 +384,10 @@ async function main() {
     return (sel - (Date.now() - 900000)) / 900000; // default range: 15 minutes
   }, Date.parse(after));
   const mStats1 = await markerFrac(page, "avg-stats-canvas");
-  const mKurt1 = await markerFrac(page, "avg-kurt");
-  console.log("marker fractions (after click):", mStats1, mKurt1, "expected ~", expectFrac);
+  const mBursts1 = await markerFrac(page, "avg-bursts");
+  console.log("marker fractions (after click):", mStats1, mBursts1, "expected ~", expectFrac);
   assert(Math.abs(mStats1 - expectFrac) < 0.06, "power marker moved to the selected time");
-  assert(Math.abs(mKurt1 - expectFrac) < 0.06, "kurtosis marker moved to the selected time");
+  assert(Math.abs(mBursts1 - expectFrac) < 0.06, "Bursts marker moved to the selected time");
 
   // Grafana-style drag-to-zoom: drag a band on the power chart and the whole
   // page zooms to that absolute range (Now off, label flips to absolute form).

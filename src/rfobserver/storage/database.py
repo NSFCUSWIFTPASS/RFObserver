@@ -2249,6 +2249,31 @@ class SensorDatabase:
         async with self._db.execute(query, bounds) as cursor:
             return [(int(r[0]), str(r[1]), int(r[2]), int(r[3])) for r in await cursor.fetchall()]
 
+    async def count_detections_by_bucket(
+        self, since: int, until: int, bucket_sec: int
+    ) -> list[tuple[int, str, int]]:
+        """(bucket start, model, count) for detections starting in [since,
+        until) (epoch seconds), in buckets of ``bucket_sec`` anchored to epoch
+        multiples. High-sensitivity run rows are excluded; no model is ''.
+
+        The bucket comes from the stored UTC ISO string cut to whole seconds,
+        for the same reason as count_detections_by_hour: parsing the full
+        value can round a start at ss.9995 or later into the next second."""
+        assert self._db is not None
+        bounds = (
+            _utc_iso(datetime.fromtimestamp(since, tz=timezone.utc)),
+            _utc_iso(datetime.fromtimestamp(until, tz=timezone.utc)),
+        )
+        b = int(bucket_sec)
+        query = (
+            "SELECT (CAST(strftime('%s', substr(start_time, 1, 19)) AS INTEGER) / ?) * ? "
+            "AS bucket, COALESCE(model, '') AS m, COUNT(*) FROM detections "
+            "WHERE start_time >= ? AND start_time < ? AND hs_run IS NULL "
+            "GROUP BY bucket, m"
+        )
+        async with self._db.execute(query, (b, b, *bounds)) as cursor:
+            return [(int(r[0]), str(r[1]), int(r[2])) for r in await cursor.fetchall()]
+
     # -- High-sensitivity runs --
 
     @_guarded_write

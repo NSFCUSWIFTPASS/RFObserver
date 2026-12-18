@@ -203,6 +203,7 @@ def test_registry_survives_bad_file(tmp_path: Path) -> None:
         "identity",
         "iq-captures",
         "detections.json",
+        "detections/counts",
         "ui-prefs",
     ],
 )

@@ -1898,6 +1898,33 @@ def _fmt_count(v: float) -> str:
 _HOURLY_LIVE_MAX_HOURS = 3
 
 
+async def _hour_rows(
+    db: Any, lo: int, hi: int
+) -> tuple[list[tuple[int, str, int, int]], int | None, int | None]:
+    """(hour, model, tried, count) rows for hours in [lo, hi), with the
+    sensor's covered_since and finalized_until.
+
+    Stored hours come from detection_hours; the last ones, not yet stored,
+    are counted live (at most _HOURLY_LIVE_MAX_HOURS of them). Hours before
+    covered_since are not returned: the caller decides whether to scan them.
+    """
+    from rfobserver.storage.database import DET_HOURS_DONE_KEY, DET_HOURS_SINCE_KEY
+
+    covered_raw = await db.get_config(DET_HOURS_SINCE_KEY)
+    done_raw = await db.get_config(DET_HOURS_DONE_KEY)
+    if covered_raw is None or done_raw is None:
+        return [], None, None
+    covered, done = int(covered_raw), int(done_raw)
+    lo = max(lo, covered)
+    rows: list[tuple[int, str, int, int]] = []
+    if lo < min(hi, done):
+        rows += await db.detection_hours(lo, min(hi, done))
+    live_lo = max(lo, done, hi - _HOURLY_LIVE_MAX_HOURS * 3600)
+    if live_lo < hi:
+        rows += await db.count_detections_by_hour(live_lo, hi)
+    return rows, covered, done
+
+
 @router.get("/detections/hourly")
 async def detections_hourly(
     request: Request, since: str | None = None, until: str | None = None
@@ -1909,8 +1936,6 @@ async def detections_hourly(
     detection_hours; the last ones, not yet stored, are counted live. Hours
     before ``covered_since`` (when the sensor started counting) are absent.
     """
-    from rfobserver.storage.database import DET_HOURS_DONE_KEY, DET_HOURS_SINCE_KEY
-
     db = _get_db(request)
     if db is None:
         raise HTTPException(status_code=503, detail="Database not connected")
@@ -1923,24 +1948,13 @@ async def detections_hourly(
         raise HTTPException(status_code=400, detail="since and until are required")
     lo = int(since_dt.timestamp()) // 3600 * 3600
     hi = -(-int(until_dt.timestamp()) // 3600) * 3600  # end of until's hour
-    covered_raw = await db.get_config(DET_HOURS_SINCE_KEY)
-    done_raw = await db.get_config(DET_HOURS_DONE_KEY)
+    rows, covered, done = await _hour_rows(db, lo, hi)
     out: dict[str, Any] = {
         "bucket_sec": 3600,
-        "covered_since": int(covered_raw) if covered_raw else None,
-        "finalized_until": int(done_raw) if done_raw else None,
+        "covered_since": covered,
+        "finalized_until": done,
         "hours": [],
     }
-    if covered_raw is None or done_raw is None:
-        return out
-    covered, done = int(covered_raw), int(done_raw)
-    lo = max(lo, covered)
-    rows: list[tuple[int, str, int, int]] = []
-    if lo < min(hi, done):
-        rows += await db.detection_hours(lo, min(hi, done))
-    live_lo = max(lo, done, hi - _HOURLY_LIVE_MAX_HOURS * 3600)
-    if live_lo < hi:
-        rows += await db.count_detections_by_hour(live_lo, hi)
 
     hours: dict[int, dict[str, Any]] = {}
     for hour, model, tried, count in rows:
@@ -1957,6 +1971,98 @@ async def detections_hourly(
             h["not_tried"] += count
     out["hours"] = [hours[k] for k in sorted(hours)]
     return out
+
+
+# Bucket sizes for /api/detections/counts. No 900 or 1800: ranges past about
+# 4 days go to whole hours, which read the detection_hours rollup instead of
+# scanning millions of detection rows.
+COUNT_BUCKETS = (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 3600, 7200, 10800, 21600, 43200, 86400)
+_COUNT_MAX_BUCKETS = 600
+# Hours before the sensor began its hourly rollup are counted from the
+# detection rows, but only the last 4 days of them: at HCRO rates (about
+# 0.5 M rows a day) a longer scan takes seconds on a Jetson, past the fleet
+# proxy's timeout. Fine buckets (under 1 h) only come with ranges under
+# about 4.2 days, so they stay within the same bound.
+COUNT_SCAN_MAX_SEC = 4 * 86400
+
+
+def pick_count_bucket(span_sec: float) -> int:
+    """The smallest bucket giving at most about 600 buckets over the span."""
+    want = span_sec / _COUNT_MAX_BUCKETS
+    return next((b for b in COUNT_BUCKETS if b >= want), COUNT_BUCKETS[-1])
+
+
+@router.get("/detections/counts", response_model=None)
+async def detections_counts(
+    request: Request, since: str | None = None, until: str | None = None
+) -> dict[str, Any] | Response:
+    """Burst counts per time bucket and model in [since, until), for the
+    Dashboard's Bursts chart.
+
+    Each bucket: a count per model and the unattributed count (no model,
+    whether or not a decoder was tried). High-sensitivity run rows are left
+    out. Buckets of an hour or more read the detection_hours rollup (hours
+    before the sensor began counting are scanned); shorter ones count the
+    detection rows. Empty buckets are omitted; ``models`` is ordered by total.
+    ``counted_since`` is where the counts start: the range's start, or later
+    when hours before the rollup were too many to scan (COUNT_SCAN_MAX_SEC).
+    """
+    from rfobserver.storage.database import DET_HOURS_SINCE_KEY
+
+    db = _get_db(request)
+    if db is None:
+        raise HTTPException(status_code=503, detail="Database not connected")
+    try:
+        since_dt = _opt_utc_dt(since)
+        until_dt = _opt_utc_dt(until)
+    except InvalidTimeFilterError as exc:
+        raise HTTPException(status_code=400, detail="Invalid since/until time") from exc
+    if since_dt is None or until_dt is None or since_dt >= until_dt:
+        raise HTTPException(status_code=400, detail="since/until required with since < until")
+    span = (until_dt - since_dt).total_seconds()
+    bucket = pick_count_bucket(span)
+    lo = int(since_dt.timestamp()) // bucket * bucket
+    hi = -(-math.ceil(until_dt.timestamp()) // bucket) * bucket
+    counts: dict[int, dict[str, int]] = {}
+
+    def add(t: int, model: str, n: int) -> None:
+        b = counts.setdefault(t // bucket * bucket, {})
+        b[model] = b.get(model, 0) + n
+
+    covered: int | None = None
+    counted_since = lo
+    async with request.app.state.counts_sem:
+        if await request.is_disconnected():
+            return Response(status_code=499)
+        if bucket >= 3600:
+            rows, covered, _done = await _hour_rows(db, lo, hi)
+            for hour, model, _tried, n in rows:
+                add(hour, model, n)
+            scan_hi = hi if covered is None else min(hi, covered)
+            scan_lo = max(lo, scan_hi - COUNT_SCAN_MAX_SEC)
+            if lo < scan_hi:
+                counted_since = scan_lo
+                for hour, model, _tried, n in await db.count_detections_by_hour(scan_lo, scan_hi):
+                    add(hour, model, n)
+        else:
+            for t, model, n in await db.count_detections_by_bucket(lo, hi, bucket):
+                add(t, model, n)
+            covered_raw = await db.get_config(DET_HOURS_SINCE_KEY)
+            covered = int(covered_raw) if covered_raw else None
+    totals: dict[str, int] = {}
+    buckets = []
+    for t in sorted(counts):
+        models = {m: n for m, n in counts[t].items() if m}
+        for m, n in models.items():
+            totals[m] = totals.get(m, 0) + n
+        buckets.append({"t": t, "models": models, "unattributed": counts[t].get("", 0)})
+    return {
+        "bucket_sec": bucket,
+        "covered_since": covered,
+        "counted_since": counted_since,
+        "buckets": buckets,
+        "models": sorted(totals, key=lambda m: (-totals[m], m)),
+    }
 
 
 @router.get("/detections/histogram", response_class=HTMLResponse)

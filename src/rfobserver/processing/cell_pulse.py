@@ -136,3 +136,186 @@ class PulseFinder:
             a = 1.0 - math.exp(-len(levels) * row_s / FLOOR_TAU_S)
             self._floor = floor + a * (float(np.median(quiet)) - floor)
         return out
+
+
+# DRX cycles a UE can be given, ms: the union of longDRX-CycleStartOffset and
+# shortDRX-Cycle in TS 36.331 DRX-Config (10 ms and up; shorter short cycles
+# are not distinguishable from activity).
+ALLOWED_CYCLES_MS: tuple[int, ...] = (
+    10, 20, 32, 40, 64, 80, 128, 160, 256, 320, 512, 640, 1024, 1280, 2048, 2560,
+)  # fmt: skip
+# Grids under this need twice the pulses: random impulses hit a 10 or 20 ms
+# grid far more often than an 80 ms one.
+SHORT_GRID_MS = 64
+# How long a lone pulse waits for a partner: three of the longest cycle.
+LONE_WAIT_S = 3 * ALLOWED_CYCLES_MS[-1] / 1000.0
+# A train ends after max(3 x its largest cycle, this) of silence.
+MIN_SILENCE_S = 2.0
+MAX_CANDIDATES = 64
+
+
+@dataclass
+class Train:
+    """One UE's pulses on a DRX grid (one written segment of them)."""
+
+    pulses: list[Pulse]
+    grid_ms: int
+    cycles_ms: list[int]
+    segment: int = 0
+
+    @property
+    def start_s(self) -> float:
+        return self.pulses[0].start_s
+
+    @property
+    def end_s(self) -> float:
+        return self.pulses[-1].end_s
+
+
+class _Group:
+    """A candidate or confirmed train while it is open."""
+
+    __slots__ = ("anchor_s", "grid_ms", "cycles", "pulses", "last_s", "confirmed", "segment",
+                 "seg_start_s", "total")  # fmt: skip
+
+    def __init__(self, p: Pulse) -> None:
+        self.anchor_s = p.start_s
+        self.grid_ms: int | None = None
+        self.cycles: set[int] = set()
+        self.pulses = [p]
+        self.last_s = p.start_s
+        self.confirmed = False
+        self.segment = 0
+        self.seg_start_s = p.start_s
+        self.total = 1  # pulses in the whole train, every segment
+
+
+def _fits(gap_ms: float, cycle_ms: int, tol_ms: float) -> bool:
+    k = round(gap_ms / cycle_ms)
+    return k >= 1 and abs(gap_ms - k * cycle_ms) <= tol_ms
+
+
+class TrainTracker:
+    """Groups pulses into DRX trains by timing.
+
+    A pulse joins an open group when its offset from the group's anchor (its
+    first pulse) is a whole number of the group's grid, within ``tol_ms``; a
+    group with one pulse takes any pulse whose gap fits an allowed cycle. The
+    grid is the largest allowed cycle that every offset fits. A group is a
+    confirmed train at ``min_pulses`` (twice that on a grid under
+    SHORT_GRID_MS). Confirmed trains are returned when they fall silent, and
+    in ``segment_s`` pieces while they last."""
+
+    def __init__(self, *, tol_ms: float, min_pulses: int, segment_s: float) -> None:
+        self.tol_ms = float(tol_ms)
+        self.min_pulses = int(min_pulses)
+        self.segment_s = float(segment_s)
+        self._groups: list[_Group] = []
+        self.stats: dict[str, int] = {
+            "pulses": 0,
+            "candidates": 0,
+            "dropped_candidates": 0,
+            "trains": 0,
+            "open_trains": 0,
+        }
+
+    def _grid_for(self, g: _Group, p: Pulse) -> int | None:
+        """The grid ``g`` would have with ``p`` added, or None if it does not fit."""
+        new_ms = (p.start_s - g.anchor_s) * 1e3
+        if g.confirmed:
+            # A confirmed train's grid is fixed (every earlier pulse fits it),
+            # so only the new pulse needs checking: O(1) on a long train.
+            assert g.grid_ms is not None
+            return g.grid_ms if _fits(new_ms, g.grid_ms, self.tol_ms) else None
+        # A candidate has at most 2 x min_pulses pulses: re-fit the grid.
+        offsets = [(q.start_s - g.anchor_s) * 1e3 for q in g.pulses[1:]] + [new_ms]
+        for c in sorted(ALLOWED_CYCLES_MS, reverse=True):
+            if g.grid_ms is not None and c > g.grid_ms:
+                continue
+            if all(_fits(x, c, self.tol_ms) for x in offsets):
+                return c
+        return None
+
+    def _needed(self, grid_ms: int) -> int:
+        return self.min_pulses * (2 if grid_ms < SHORT_GRID_MS else 1)
+
+    def _add(self, g: _Group, p: Pulse, grid: int) -> list[Train]:
+        out: list[Train] = []
+        if g.confirmed and p.start_s - g.seg_start_s >= self.segment_s:
+            out.append(self._train(g))
+            g.segment += 1
+            g.pulses = []
+            g.seg_start_s = p.start_s
+            # Offsets stay relative to the anchor; keep it as the first pulse.
+        gap_ms = (p.start_s - g.last_s) * 1e3
+        for c in ALLOWED_CYCLES_MS:
+            if abs(gap_ms - c) <= self.tol_ms:
+                g.cycles.add(c)
+        g.grid_ms = grid
+        g.pulses.append(p)
+        g.last_s = p.start_s
+        g.total += 1
+        if not g.confirmed and g.total >= self._needed(grid):
+            g.confirmed = True
+        return out
+
+    def _train(self, g: _Group) -> Train:
+        assert g.grid_ms is not None
+        self.stats["trains"] += 1
+        return Train(list(g.pulses), g.grid_ms, sorted(g.cycles), g.segment)
+
+    def _silence_s(self, g: _Group) -> float:
+        if g.grid_ms is None:
+            return LONE_WAIT_S
+        biggest = max([*g.cycles, g.grid_ms])
+        return max(3 * biggest / 1000.0, MIN_SILENCE_S)
+
+    def feed(self, pulses: list[Pulse], now_s: float) -> list[Train]:
+        """Take pulses (in time order) seen up to ``now_s``; return the trains
+        that ended or finished a segment."""
+        out: list[Train] = []
+        for p in pulses:
+            self.stats["pulses"] += 1
+            out += self._expire(p.start_s)
+            best: tuple[int, int, _Group] | None = None  # (confirmed, grid, group)
+            for g in self._groups:
+                grid = self._grid_for(g, p)
+                if grid is None:
+                    continue
+                key = (int(g.confirmed), grid)
+                if best is None or key > best[:2]:
+                    best = (key[0], key[1], g)
+            if best is not None:
+                out += self._add(best[2], p, best[1])
+                continue
+            self._groups.append(_Group(p))
+            self.stats["candidates"] += 1
+            unconfirmed = [g for g in self._groups if not g.confirmed]
+            if len(unconfirmed) > MAX_CANDIDATES:
+                self._groups.remove(unconfirmed[0])
+                self.stats["dropped_candidates"] += 1
+        out += self._expire(now_s)
+        self.stats["open_trains"] = sum(1 for g in self._groups if g.confirmed)
+        return out
+
+    def _expire(self, now_s: float) -> list[Train]:
+        out: list[Train] = []
+        keep: list[_Group] = []
+        for g in self._groups:
+            if now_s - g.last_s <= self._silence_s(g):
+                keep.append(g)
+            elif g.confirmed:
+                if g.pulses:
+                    out.append(self._train(g))
+            else:
+                self.stats["dropped_candidates"] += 1
+        self._groups = keep
+        return out
+
+    def flush(self) -> list[Train]:
+        """A break or stop: return the confirmed trains, drop the candidates."""
+        out = [self._train(g) for g in self._groups if g.confirmed and g.pulses]
+        self.stats["dropped_candidates"] += sum(1 for g in self._groups if not g.confirmed)
+        self._groups = []
+        self.stats["open_trains"] = 0
+        return out

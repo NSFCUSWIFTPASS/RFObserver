@@ -92,3 +92,97 @@ def test_reset_drops_an_open_pulse():
     finder.reset()
     out += finder.feed(levels[2000:], 2000 * ROW, ROW)
     assert out == []
+
+
+# -- TrainTracker --
+
+
+def _tracker(**kw):
+    from rfobserver.processing.cell_pulse import TrainTracker
+
+    args = {"tol_ms": 0.4, "min_pulses": 4, "segment_s": 600.0}
+    args.update(kw)
+    return TrainTracker(**args)
+
+
+def _p(t_s: float, dur_s: float = 0.001):
+    from rfobserver.processing.cell_pulse import Pulse
+
+    return Pulse(t_s, t_s + dur_s, -80.0, 15.0)
+
+
+def test_nne60_pulses_make_one_train_on_80_ms():
+    levels, row_s = _nne60()
+    pulses = _feed(PulseFinder(rise_db=6.0), levels, row_s)
+    tracker = _tracker()
+    out = tracker.feed(pulses, len(levels) * row_s)
+    out += tracker.flush()
+    assert len(out) == 1
+    train = out[0]
+    assert train.grid_ms == 80
+    assert train.cycles_ms == [80, 320]
+    assert len(train.pulses) == 9  # pulse 1 (63 ms early) is not on the grid
+
+
+def test_random_impulses_make_no_train():
+    rng = np.random.default_rng(1)
+    times = np.sort(rng.uniform(0, 600, 500))
+    tracker = _tracker()
+    out = []
+    for t in times:
+        out += tracker.feed([_p(float(t))], float(t) + 0.002)
+    out += tracker.flush()
+    assert out == []
+
+
+def test_two_interleaved_ues_make_two_trains():
+    a = [i * 0.320 for i in range(20)]
+    b = [0.117 + i * 0.640 for i in range(20)]
+    tracker = _tracker()
+    out = []
+    for t in sorted(a + b):
+        out += tracker.feed([_p(t)], t + 0.002)
+    out += tracker.flush()
+    assert sorted(t.grid_ms for t in out) == [320, 640]
+
+
+def test_short_grid_needs_twice_the_pulses():
+    for n, want in ((6, 0), (8, 1)):
+        tracker = _tracker()
+        out = []
+        for i in range(n):
+            t = 1.0 + i * 0.020
+            out += tracker.feed([_p(t)], t + 0.002)
+        out += tracker.flush()
+        assert len(out) == want, n
+
+
+def test_train_ends_after_three_cycles_of_silence():
+    tracker = _tracker()
+    last = 0.0
+    for i in range(10):
+        last = i * 0.320
+        assert tracker.feed([_p(last)], last + 0.002) == []
+    assert tracker.feed([], last + 1.9) == []
+    done = tracker.feed([], last + 2.1)
+    assert len(done) == 1 and len(done[0].pulses) == 10
+
+
+def test_hour_long_train_is_written_in_segments():
+    tracker = _tracker(segment_s=600.0)
+    period = 0.320
+    out = []
+    t_next = 0.0
+    n = 0
+    for sec in range(1, 3601):
+        batch = []
+        while t_next < sec and t_next < 3600:
+            batch.append(_p(t_next))
+            t_next = (n + 1) * period
+            n += 1
+        out += tracker.feed(batch, float(sec))
+    out += tracker.flush()
+    assert [t.segment for t in out] == [0, 1, 2, 3, 4, 5]
+    for a, b in zip(out, out[1:], strict=False):
+        assert b.start_s > a.end_s and b.start_s - a.end_s < 0.33
+    assert abs(sum(len(t.pulses) for t in out) - 11250) <= 1

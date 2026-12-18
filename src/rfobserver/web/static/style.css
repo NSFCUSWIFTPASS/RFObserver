@@ -1499,8 +1499,8 @@ body {
 
 /* Averaged-history page */
 /* Grafana-style: this page uses the full window width instead of the 960px
-   reading column, with real gaps between the bar, the chart grid, and the
-   detections card. */
+   reading column, with real gaps between the bar and the chart grid. On a
+   wide window it also fills the height (see the min-width: 901px block). */
 .content:has(.avg-picker-card) {
     max-width: none;
     display: flex;
@@ -1521,20 +1521,20 @@ body {
 }
 
 /* Two-column chart grid: power + waterfall on the left (time-correlated),
-   PSD + kurtosis on the right. */
+   PSD + Bursts on the right. */
 .avg-grid {
     display: grid;
     grid-template-columns: 1fr 1fr;
     grid-template-areas:
         "power psd"
-        "wf kurt";
+        "wf bursts";
     gap: 16px;
 }
 
 .avg-grid-power { grid-area: power; }
 .avg-grid-psd { grid-area: psd; }
 .avg-grid-wf { grid-area: wf; }
-.avg-grid-kurt { grid-area: kurt; }
+.avg-grid-bursts { grid-area: bursts; }
 
 .avg-grid .avg-panel {
     min-width: 0; /* let the grid tracks shrink below content width */
@@ -1547,11 +1547,11 @@ body {
             "power"
             "wf"
             "psd"
-            "kurt";
+            "bursts";
     }
 }
 
-/* Fill card (kurtosis): stretch the canvas to the grid row's height, which
+/* Fill card (Bursts): stretch the canvas to the grid row's height, which
    the tall waterfall card drives. */
 .avg-fill {
     display: flex;
@@ -1586,7 +1586,7 @@ body {
 }
 
 /* Time-domain charts support grafana-style drag-to-zoom. */
-.avg-chart-stats, .avg-chart-kurt, .avg-chart-wf {
+.avg-chart-stats, .avg-chart-bursts, .avg-chart-wf {
     cursor: crosshair;
 }
 
@@ -1631,6 +1631,77 @@ body {
 
 .avg-panel.stale .card-body {
     opacity: 0.45;
+}
+
+/* Wide windows (a 4K display): the page fills the window height with no
+   scroll. The bar keeps its height; the 2x2 grid takes the rest in two equal
+   rows, and every chart stretches to its card (the JS matches the canvas
+   backing store to the displayed size). Narrow windows keep the one-column
+   layout with its fixed chart heights. */
+@media (min-width: 901px) {
+    .content:has(.avg-picker-card) {
+        height: calc(100vh - 48px - 56px);
+    }
+
+    .avg-grid {
+        flex: 1;
+        min-height: 0;
+        grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+    }
+
+    .avg-grid .avg-panel {
+        display: flex;
+        flex-direction: column;
+        min-height: 0;
+    }
+
+    .avg-grid .avg-panel .card-body {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+    }
+
+    /* flex-basis 0: the canvas height attribute (its backing store) must not
+       feed back into the layout that sizes it. */
+    .avg-grid .avg-chart-hold,
+    .avg-grid .avg-wf-wrap {
+        flex: 1 1 0;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+    }
+
+    .avg-grid .avg-chart-stats,
+    .avg-grid .avg-chart-psd,
+    .avg-grid .avg-chart-wf,
+    .avg-grid .avg-chart-bursts {
+        flex: 1 1 0;
+        height: auto;
+        min-height: 0;
+    }
+}
+
+/* Bursts chart legend: each model's swatch, name and total in the range. */
+.avg-bursts-legend {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    margin-left: 12px;
+    font-weight: 400;
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.avg-bursts-key {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+
+.avg-bursts-n {
+    font-variant-numeric: tabular-nums;
+    opacity: 0.7;
 }
 
 /* Spinning circle next to the time-range button. Space is always reserved

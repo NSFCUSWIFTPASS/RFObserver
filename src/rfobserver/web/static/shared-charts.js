@@ -175,3 +175,45 @@ function rowAtTime(stats, t) {
     }
     return best < 0 ? 0 : best;
 }
+
+// --- Bursts chart (Dashboard): per-model burst counts per time bucket ---
+
+// Fixed colours for the decoders' models; others get a stable colour from a
+// hash of the name; unattributed ("") is neutral grey.
+const BURST_COLOURS = {
+    "RFID-Reader": "#3987e5",
+    "SilverSpring-Mesh": "#d95926",
+    "SSM": "#199e70",
+    "Tone": "#c98500",
+    "": "#6b6f7a",
+};
+const BURST_PALETTE = ["#d55181", "#8a63d2", "#2fa7b4", "#9bb53b", "#e07b39", "#5b8def", "#c94f4f", "#4fa36b"];
+
+function burstColour(model) {
+    if (Object.prototype.hasOwnProperty.call(BURST_COLOURS, model)) return BURST_COLOURS[model];
+    let h = 0;
+    for (let i = 0; i < model.length; i++) h = (h * 31 + model.charCodeAt(i)) >>> 0;
+    return BURST_PALETTE[h % BURST_PALETTE.length];
+}
+
+// Stack each bucket of a /api/detections/counts answer: models in the
+// answer's order (largest total first), unattributed ("") on top.
+// Returns {buckets: [{t, total, segs: [{model, n, y0, y1}]}], max, models}.
+function burstStacks(counts) {
+    if (!counts || !Array.isArray(counts.buckets)) return { buckets: [], max: 0, models: [] };
+    const models = Array.isArray(counts.models) ? counts.models.slice() : [];
+    let max = 0;
+    const buckets = counts.buckets.map(function (b) {
+        const segs = [];
+        let y = 0;
+        for (const m of models) {
+            const n = (b.models && b.models[m]) || 0;
+            if (n > 0) { segs.push({ model: m, n: n, y0: y, y1: y + n }); y += n; }
+        }
+        const u = b.unattributed || 0;
+        if (u > 0) { segs.push({ model: "", n: u, y0: y, y1: y + u }); y += u; }
+        if (y > max) max = y;
+        return { t: b.t, total: y, segs: segs };
+    });
+    return { buckets: buckets, max: max, models: models };
+}

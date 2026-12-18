@@ -27,7 +27,8 @@ def test_plot_style_script_reads_and_saves_the_plot_preference() -> None:
 
 @pytest.mark.parametrize(
     ("template", "switches"),
-    [("averaged.html", 2), ("fleet_live.html", 2), ("dashboard.html", 1)],
+    # averaged.html: power only; its kurtosis chart became the Bursts bar chart.
+    [("averaged.html", 1), ("fleet_live.html", 2), ("dashboard.html", 1)],
 )
 def test_each_power_and_kurtosis_chart_has_a_points_switch(template: str, switches: int) -> None:
     html = (TEMPLATES / template).read_text()

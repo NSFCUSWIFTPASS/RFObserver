@@ -2,23 +2,25 @@
  * Averaged-history UI (the landing Dashboard, page /; also /averaged/).
  *
  * Fetches the aggregated waterfall (binary), the blob-independent stats
- * timeline, and the range's detections; renders the stats chart, a
- * time-bucketed PSD waterfall with a captures-style selector line, the
- * selected bucket's PSD spectrum, per-bucket stats, and a detections table.
- * Rendering reuses shared-charts.js (powerToColor, drawPSD). Unlike the live
- * and captures pages, no detection boxes are drawn over the waterfall here —
- * averaged data has no per-burst meaning, and the table below lists them.
+ * timeline, and the range's burst counts per model (/api/detections/counts);
+ * renders the stats chart, a time-bucketed PSD waterfall with a
+ * captures-style selector line, the selected bucket's PSD spectrum,
+ * per-bucket stats, and the Bursts chart. Rendering reuses shared-charts.js
+ * (powerToColor, drawPSD, burstStacks). Unlike the live and captures pages,
+ * no detection boxes are drawn over the waterfall here: averaged data has no
+ * per-burst meaning, and the Detections page lists the bursts.
  *
  * Layout is Grafana-inspired: the page uses the full window width and the
  * charts size to their cards (the canvas backing store is matched to the
  * displayed size on boot and on window resize). The charts form a two-column
- * grid: power + waterfall on the left, PSD + kurtosis on the right.
+ * grid that fills the window height: power + waterfall on the left, PSD +
+ * Bursts on the right.
  *
  * The waterfall is rotated so its X axis is TIME — identical span and width
  * to the power chart directly above it, so the two are time-correlated — and
  * its Y axis is frequency (low frequencies at the bottom). Clicking selects
  * a time column; the selector is a vertical line on the waterfall, and the
- * same time is marked with a vertical line on the power and kurtosis charts
+ * same time is marked with a vertical line on the power and Bursts charts
  * so the selection correlates across all panels.
  *
  * "Now" mode (grafana-style, the default): the range end tracks the current
@@ -33,7 +35,7 @@
  * and the chart panels dim until the load completes.
  *
  * Drag-to-zoom (grafana-style): dragging a horizontal band on the power,
- * kurtosis, or waterfall chart zooms the whole page to that absolute range
+ * Bursts, or waterfall chart zooms the whole page to that absolute range
  * (Now turns off). A sub-threshold drag is a plain click — on the waterfall
  * that selects the time column.
  *
@@ -43,7 +45,7 @@
  * live mode for live ranges and the exact window for absolute ones.
  *
  * Manual display scale: each chart header carries its own Scale low/high
- * inputs (waterfall, PSD: dBFS; power: dB; kurtosis: unitless); empty
+ * inputs (waterfall, PSD: dBFS; power: dB); empty
  * bounds auto-scale from the data. Focusing an empty input fills in the
  * bound currently in use, so the arrow keys step from it; the charts redraw
  * on every edit. The scale is persisted server-side in the DB config table
@@ -104,8 +106,8 @@
 
     // Fleet mode (window.RFOBS_FLEET, set by the fleet server's page): the
     // page shows one sensor's waterfall and spectrum through the fleet's
-    // read-only proxy (apiBase), and every sensor on the power and kurtosis
-    // charts. Display preferences (/api/ui-prefs) stay the fleet's own.
+    // read-only proxy (apiBase), and every sensor on the power chart (the
+    // Bursts chart shows the selected sensor). Display preferences (/api/ui-prefs) stay the fleet's own.
     const FLEET = window.RFOBS_FLEET || null;
     let API = FLEET ? FLEET.apiBase : "";  // changes with the sensor buttons
     // Fleet charts refresh at most this often, over a range snapped to the
@@ -143,13 +145,13 @@
         },
         wf: null,        // parseWaterfall result: {bucketCount, numBins, meta, rows, stats, freqs}
         stats: null,     // /api/averaged/stats JSON
-        detections: [],
+        burstCounts: null, // /api/detections/counts JSON; {missing: true} on a sensor without it
         iqCaptures: [],  // IQ capture spans overlapping the range (availability highlights)
         iqBands: [],     // pixel rects of the drawn highlights, for click/hover hit-testing
         showIq: true,    // the IQ highlights switch on the power chart (remembered per browser)
         selRow: 0,
         crosshairBin: -1,
-        hoverMs: null,   // time under the cursor on the power/kurtosis charts, or null
+        hoverMs: null,   // time under the cursor on the power/Bursts charts, or null
         // Fleet mode: every sensor's stats series, which ones the legend hid,
         // and the range/time of the last fetch (see loadFleetStats).
         fleet: { series: [], loaded: false, hidden: loadFleetHidden(), key: null, at: 0,
@@ -159,7 +161,6 @@
             wf_lo: null, wf_hi: null,
             psd_lo: null, psd_hi: null,
             pwr_lo: null, pwr_hi: null,
-            kurt_lo: null, kurt_hi: null,
         },
     };
 
@@ -171,14 +172,11 @@
         psd_hi: "avg-scale-psd-hi",
         pwr_lo: "avg-scale-pwr-lo",
         pwr_hi: "avg-scale-pwr-hi",
-        kurt_lo: "avg-scale-kurt-lo",
-        kurt_hi: "avg-scale-kurt-hi",
     };
     const SCALE_PAIRS = [
         ["wf_lo", "wf_hi"],
         ["psd_lo", "psd_hi"],
         ["pwr_lo", "pwr_hi"],
-        ["kurt_lo", "kurt_hi"],
     ];
 
     // --- date helpers ---
@@ -760,13 +758,13 @@
     }
 
     // Fill an empty bound with the value the chart is drawing with, rounded
-    // outward (1 dB, or 0.1 for kurtosis), so the arrow keys step from it.
+    // outward to whole dB, so the arrow keys step from it.
     // Left untouched, it reverts to empty (auto) on blur.
     function fillScaleFromAuto(el, key) {
         if (el.value.trim() !== "") return;
         const a = state.autoScale[key];
         if (a == null || !isFinite(a)) return;
-        const step = key.indexOf("kurt") === 0 ? 0.1 : 1;
+        const step = 1;
         const lo = key.slice(-3) === "_lo";
         const v = (lo ? Math.floor(a / step) : Math.ceil(a / step)) * step;
         el.value = String(Number(v.toFixed(step < 1 ? 1 : 0)));
@@ -852,7 +850,7 @@
     // Match each chart canvas's backing store to its displayed size so the
     // charts are crisp at any window width. CSS controls the display size.
     function fitCanvases() {
-        ["avg-stats-canvas", "avg-wf", "avg-wf-overlay", "avg-psd", "avg-kurt"].forEach(function (id) {
+        ["avg-stats-canvas", "avg-wf", "avg-wf-overlay", "avg-psd", "avg-bursts"].forEach(function (id) {
             const c = $(id);
             const w = Math.max(64, Math.round(c.clientWidth));
             const h = Math.max(64, Math.round(c.clientHeight));
@@ -968,12 +966,12 @@
                 if (plan.bucketSec !== null) rangeParams.set("bucket_sec", String(plan.bucketSec));
             }
             const startedAt = performance.now();
-            let wfResp, statsResp, detResp, iqResp;
+            let wfResp, statsResp, countsResp, iqResp;
             try {
-                [wfResp, statsResp, detResp, iqResp] = await Promise.all([
+                [wfResp, statsResp, countsResp, iqResp] = await Promise.all([
                     tagged("waterfall", API + "/api/averaged/waterfall?" + rangeParams.toString(), abort.signal),
                     tagged("stats", API + "/api/averaged/stats?" + rangeParams.toString(), abort.signal),
-                    tagged("detections", API + "/api/detections.json?" + params.toString(), abort.signal),
+                    tagged("counts", API + "/api/detections/counts?" + params.toString(), abort.signal),
                     tagged("iq-captures", API + "/api/iq-captures?" + params.toString(), abort.signal),
                 ]);
             } catch (err) {
@@ -1000,7 +998,7 @@
             let wf = parseWaterfall(buf);
             let statsJson = statsResp.ok ? await statsResp.json() : null;
             if (seq !== state.loadSeq) return;
-            const detList = detResp.ok ? (await detResp.json()).detections : [];
+            const counts = await readCounts(countsResp);
             if (seq !== state.loadSeq) return;
             const iqList = iqResp && iqResp.ok ? (await iqResp.json()).captures : [];
             if (seq !== state.loadSeq) return;
@@ -1020,7 +1018,7 @@
             }
             state.wf = wf;
             state.stats = statsJson;
-            state.detections = detList;
+            state.burstCounts = counts;
             state.iqCaptures = iqList || [];
             const slider = $("avg-slider");
             slider.min = "0";
@@ -1031,10 +1029,9 @@
                 $("avg-updated").textContent = "Updated " + new Date().toLocaleTimeString();
                 renderWaterfall();
                 renderStatsChart();
-                renderKurtosisChart();
+                renderBurstsChart();
                 renderPSD();
                 renderBucketStats();
-                renderDetections();
                 updateWfLabel();
                 ok = true;
                 return;
@@ -1082,7 +1079,7 @@
         }
     }
 
-    // --- fleet: every sensor's power and kurtosis ---
+    // --- fleet: every sensor's power ---
 
     // A function declaration (hoisted), with its key inline: `state` calls it
     // before any const below this point exists.
@@ -1123,7 +1120,7 @@
             state.fleet.loaded = true;
             renderFleetLegends();
             renderStatsChart();
-            renderKurtosisChart();
+            renderBurstsChart();
         } catch (_) { /* the next load retries */ }
     }
 
@@ -1140,7 +1137,7 @@
                 + escapeHtml(s.colour) + ';"></span>' + escapeHtml(s.label)
                 + (s.error ? " (offline)" : "") + "</button>";
         }).join("");
-        for (const id of ["fleet-legend-pwr", "fleet-legend-kurt"]) {
+        for (const id of ["fleet-legend-pwr"]) {
             const el = $(id);
             if (el) el.innerHTML = html;
         }
@@ -1154,7 +1151,7 @@
 
     function setupFleetLegends() {
         if (!FLEET) return;
-        for (const id of ["fleet-legend-pwr", "fleet-legend-kurt"]) {
+        for (const id of ["fleet-legend-pwr"]) {
             const el = $(id);
             if (!el) continue;
             el.addEventListener("click", function (e) {
@@ -1168,7 +1165,7 @@
                 } catch (_) { /* not remembered */ }
                 renderFleetLegends();
                 renderStatsChart();
-                renderKurtosisChart();
+                renderBurstsChart();
             });
         }
     }
@@ -1243,7 +1240,7 @@
                 wf: { bucketCount: wf.bucketCount, numBins: wf.numBins, meta: wf.meta,
                     stats: wf.stats, freqs: wf.freqs, isRaw: wf.isRaw, rows: flat },
                 stats: state.stats,
-                detections: state.detections,
+                burstCounts: state.burstCounts,
                 iqCaptures: state.iqCaptures,
             };
             const tx = db.transaction(CACHE_STORE, "readwrite");
@@ -1275,7 +1272,7 @@
             }
             state.wf = Object.assign({}, e.wf, { rows: rows });
             state.stats = e.stats;
-            state.detections = e.detections || [];
+            state.burstCounts = e.burstCounts || null;
             state.iqCaptures = e.iqCaptures || [];
             state.inc = { key: incKey(), fullAtMs: e.fullAtMs };
             state.untilMs = Date.now();
@@ -1306,10 +1303,9 @@
         renderLegend();
         renderWaterfall();
         renderStatsChart();
-        renderKurtosisChart();
+        renderBurstsChart();
         renderPSD();
         renderBucketStats();
-        renderDetections();
         updateWfLabel();
     }
 
@@ -1516,7 +1512,7 @@
     }
 
     // Vertical white line at the selected bucket's start time, drawn on the
-    // power and kurtosis charts so the selection correlates across panels.
+    // power and Bursts charts so the selection correlates across panels.
     function drawSelectionMarker(ctx, W, H) {
         const wf = state.wf;
         const spanMs = state.untilMs - state.sinceMs;
@@ -1580,15 +1576,14 @@
         return best;
     }
 
-    // --- the power and kurtosis series ---
+    // --- the power series ---
 
-    // What the two time charts draw. On a sensor: one series from its own
+    // What the power chart draws. On a sensor: one series from its own
     // stats. In the fleet: one per shown sensor, in its fixed colour, from
     // /fleet/api/stats; the selected sensor is drawn last, on top.
-    const SINGLE_COLOUR = { pwr: "#0071e3", kurt: "#ff9f0a" };
+    const SINGLE_COLOUR = { pwr: "#0071e3" };
     const SERIES_VALUE = {
         pwr: function (p) { return p.pwr_avg; },
-        kurt: function (p) { return p.kurtosis; },
     };
 
     function chartSeries(kind) {
@@ -1654,7 +1649,7 @@
         }
     }
 
-    // --- hover readout on the power and kurtosis charts ---
+    // --- hover readout on the power chart ---
 
     // Hovering either chart sets state.hoverMs; both draw a crosshair there so
     // the two read against each other, and the hovered one shows a tooltip.
@@ -1782,13 +1777,154 @@
         });
     }
 
-    // Kurtosis timeline from the same stats points as the power chart
-    // (blob-independent, so it works beyond the PSD retention window).
-    function renderKurtosisChart() {
-        renderTimeChart("avg-kurt", "kurt", {
-            iqBands: false, minPad: 0.5, loKey: "kurt_lo", hiKey: "kurt_hi",
-            fmt: function (v) { return v.toFixed(1); },
+    // --- the Bursts chart: burst counts per model over the range ---
+
+    // A /api/detections/counts answer; {missing: true} when the sensor has no
+    // such endpoint (an older version), null when it failed.
+    async function readCounts(resp) {
+        if (!resp) return null;
+        if (resp.status === 404) return { missing: true };
+        if (!resp.ok) return null;
+        try { return await resp.json(); } catch (_) { return null; }
+    }
+
+    // The bucket under pixel x of the Bursts chart, or null.
+    function burstAt(x, W) {
+        const c = state.burstCounts;
+        const spanMs = state.untilMs - state.sinceMs;
+        if (!c || c.missing || !c.buckets || spanMs <= 0) return null;
+        const ms = state.sinceMs + (x / W) * spanMs;
+        const bms = c.bucket_sec * 1000;
+        for (const b of c.buckets) {
+            if (ms >= b.t * 1000 && ms < b.t * 1000 + bms) return b;
+        }
+        return null;
+    }
+
+    function renderBurstsLegend(stacks) {
+        const el = $("avg-bursts-legend");
+        if (!el) return;
+        const totals = {};
+        let unattributed = 0;
+        for (const b of stacks.buckets) {
+            for (const sg of b.segs) {
+                if (sg.model) totals[sg.model] = (totals[sg.model] || 0) + sg.n;
+                else unattributed += sg.n;
+            }
+        }
+        const items = stacks.models.map(function (m) { return [m, m, totals[m] || 0]; });
+        if (unattributed) items.push(["", "Unattributed", unattributed]);
+        el.innerHTML = items.map(function (it) {
+            return '<span class="avg-bursts-key"><span class="fleet-swatch" style="background:'
+                + burstColour(it[0]) + ';"></span>' + escapeHtml(it[1]) + " "
+                + '<span class="avg-bursts-n">' + it[2].toLocaleString() + "</span></span>";
+        }).join("");
+    }
+
+    // Stacked bars per bucket on the page's time axis: one colour per model,
+    // unattributed in grey on top, so a bar's height is the bucket's total.
+    function renderBurstsChart() {
+        const canvas = $("avg-bursts");
+        const W = canvas.width;
+        const H = canvas.height;
+        const ctx = canvas.getContext("2d");
+        ctx.clearRect(0, 0, W, H);
+        ctx.fillStyle = "#1a1a2e";
+        ctx.fillRect(0, 0, W, H);
+        const c = state.burstCounts;
+        const stacks = burstStacks(c && !c.missing ? c : null);
+        renderBurstsLegend(stacks);
+        const spanMs = state.untilMs - state.sinceMs;
+        const message = function (text) {
+            ctx.fillStyle = "rgba(255,255,255,0.4)";
+            ctx.font = "12px -apple-system, sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillText(text, W / 2, H / 2);
+        };
+        if (c && c.missing) { message("Not available on this sensor's version"); return; }
+        if (!c) { message(FLEET && !state.fleet.loaded ? "Loading sensors..." : "No burst counts"); return; }
+        if (!stacks.max || spanMs <= 0) {
+            message("No bursts in range");
+            drawSelectionMarker(ctx, W, H);
+            drawTimeTicks(ctx, W, H);
+            return;
+        }
+        const X = function (ms) { return ((ms - state.sinceMs) / spanMs) * W; };
+        const top = stacks.max * 1.1;
+        const Y = function (v) { return H - 2 - (v / top) * (H - 4); };
+        ctx.strokeStyle = "rgba(255,255,255,0.06)";
+        ctx.lineWidth = 1;
+        for (let i = 1; i < 5; i++) {
+            const y = (H / 5) * i;
+            ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+        }
+        const bms = c.bucket_sec * 1000;
+        for (const b of stacks.buckets) {
+            const x0 = X(b.t * 1000);
+            const x1 = X(b.t * 1000 + bms);
+            if (x1 < 0 || x0 > W) continue;
+            // At least one pixel wide, with a hairline gap when there is room.
+            const w = Math.max(1, x1 - x0 - (x1 - x0 > 3 ? 1 : 0));
+            for (const sg of b.segs) {
+                ctx.fillStyle = burstColour(sg.model);
+                const ya = Y(sg.y1);
+                ctx.fillRect(x0, ya, w, Math.max(1, Y(sg.y0) - ya));
+            }
+        }
+        drawSelectionMarker(ctx, W, H);
+        if (state.hoverMs != null) {
+            const px = Math.round(X(state.hoverMs)) + 0.5;
+            ctx.save();
+            ctx.strokeStyle = "rgba(255,255,255,0.35)";
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath(); ctx.moveTo(px, 0); ctx.lineTo(px, H); ctx.stroke();
+            ctx.restore();
+        }
+        ctx.fillStyle = "rgba(255,255,255,0.5)";
+        ctx.font = "10px -apple-system, sans-serif";
+        ctx.textAlign = "left";
+        const per = c.bucket_sec >= 3600 ? (c.bucket_sec / 3600) + " h"
+            : c.bucket_sec >= 60 ? (c.bucket_sec / 60) + " min" : c.bucket_sec + " s";
+        ctx.fillText(Math.round(top).toLocaleString() + " per " + per, 4, 12);
+        ctx.fillText("0", 4, H - 4);
+        drawTimeTicks(ctx, W, H);
+    }
+
+    // Hover readout: the bucket's time, each model's count, and the total.
+    function setupBurstsHover(canvas, tip) {
+        const hide = function () {
+            tip.style.display = "none";
+            if (state.hoverMs != null) setHover(null);
+        };
+        canvas.addEventListener("mousemove", function (e) {
+            if (e.buttons & 1) { hide(); return; }
+            const spanMs = state.untilMs - state.sinceMs;
+            const c = state.burstCounts;
+            if (!c || c.missing || spanMs <= 0) { hide(); return; }
+            const rect = canvas.getBoundingClientRect();
+            const xCss = e.clientX - rect.left;
+            const x = xCss * (canvas.width / rect.width);
+            setHover(state.sinceMs + (x / canvas.width) * spanMs);
+            const b = burstAt(x, canvas.width);
+            if (!b) {
+                showTip(tip, rect, xCss, [new Date(state.hoverMs).toLocaleString(), "No bursts"]);
+                return;
+            }
+            const lines = [new Date(b.t * 1000).toLocaleString()];
+            let total = b.unattributed || 0;
+            for (const m of c.models) {
+                const n = b.models[m];
+                if (!n) continue;
+                total += n;
+                lines.push({ colour: burstColour(m), text: m + "  " + n.toLocaleString() });
+            }
+            if (b.unattributed) {
+                lines.push({ colour: burstColour(""), text: "Unattributed  " + b.unattributed.toLocaleString() });
+            }
+            lines.push("Total  " + total.toLocaleString());
+            showTip(tip, rect, xCss, lines);
         });
+        canvas.addEventListener("mouseleave", hide);
     }
 
     function selectedPowers() {
@@ -1852,27 +1988,6 @@
                 + (m.bucket_sec >= 60 ? "(" + (m.bucket_sec / 60).toFixed(1) + " min/row)"
                     : "(" + m.bucket_sec.toFixed(1) + " s/row)");
         }
-    }
-
-    function renderDetections() {
-        const tbody = $("avg-det-tbody");
-        $("avg-det-count").textContent =
-            state.detections.length ? "(" + state.detections.length + ")" : "";
-        if (!state.detections.length) {
-            tbody.innerHTML = '<tr><td colspan="5" class="placeholder-text">No detections in range</td></tr>';
-            return;
-        }
-        let h = "";
-        for (const det of state.detections) {
-            const t = new Date(det.start_time).toLocaleString();
-            const f = (det.center_freq_hz / 1e6).toFixed(3) + " MHz";
-            const bw = (det.bandwidth_hz / 1e3).toFixed(1) + " kHz";
-            const dur = (det.duration_ms != null ? det.duration_ms : 0).toFixed(2) + " ms";
-            const peak = (det.peak_power_db != null ? det.peak_power_db : 0).toFixed(1) + " dB";
-            h += "<tr><td>" + t + "</td><td>" + f + "</td><td>" + bw + "</td><td>" + dur
-                + "</td><td>" + peak + "</td></tr>";
-        }
-        tbody.innerHTML = h;
     }
 
     // --- drag-to-zoom (grafana-style) ---
@@ -1955,7 +2070,7 @@
         $("avg-time").textContent = s ? new Date(s.start_epoch * 1000).toLocaleString() : "--";
         renderWaterfall();
         renderStatsChart();
-        renderKurtosisChart();
+        renderBurstsChart();
         renderPSD();
         renderBucketStats();
     }
@@ -1985,7 +2100,7 @@
     function setHover(ms) {
         state.hoverMs = ms;
         renderStatsChart();
-        renderKurtosisChart();
+        renderBurstsChart();
     }
 
     // Tooltip text, one line per entry, placed beside the cursor and flipped
@@ -2079,11 +2194,10 @@
                 ? "/captures?sensor=" + encodeURIComponent(FLEET.selected) + "&file=" + file
                 : "/captures/?file=" + file;
         });
-        attachDragZoom($("avg-kurt"), $("avg-kurt"), renderKurtosisChart, null);
+        attachDragZoom($("avg-bursts"), $("avg-bursts"), renderBurstsChart, null);
         setupHover(statsCanvas, $("avg-stats-tooltip"), "pwr",
             function (v) { return (FLEET ? "" : "Avg ") + v.toFixed(1) + " dB"; }, true);
-        setupHover($("avg-kurt"), $("avg-kurt-tooltip"), "kurt",
-            function (v) { return (FLEET ? "" : "Kurtosis ") + v.toFixed(2); }, false);
+        setupBurstsHover($("avg-bursts"), $("avg-bursts-tooltip"));
         attachDragZoom($("avg-wf"), $("avg-wf-overlay"), renderWfOverlay, function (x) {
             const idx = rowForPixelX(x);
             if (idx >= 0) selectRow(idx);
@@ -2313,17 +2427,17 @@
                 const rs = await Promise.all([
                     fetch(base + "/api/averaged/waterfall?" + qs),
                     fetch(base + "/api/averaged/stats?" + qs),
-                    fetch(base + "/api/detections.json?" + qs),
+                    fetch(base + "/api/detections/counts?" + qs),
                     fetch(base + "/api/iq-captures?" + qs),
                 ]);
                 if (!rs[0].ok) return;
                 const wf = parseWaterfall(await rs[0].arrayBuffer());
                 const stats = rs[1].ok ? await rs[1].json() : null;
-                const det = rs[2].ok ? (await rs[2].json()).detections : [];
+                const counts = await readCounts(rs[2]);
                 const iq = rs[3].ok ? (await rs[3].json()).captures : [];
                 // Shown meanwhile (its own load is fresher), or a new range.
                 if (s.id === FLEET.selected || rangeKey() !== key) return;
-                e.data = { key: key, wf: wf, stats: stats, detections: det || [], iqCaptures: iq || [] };
+                e.data = { key: key, wf: wf, stats: stats, burstCounts: counts, iqCaptures: iq || [] };
             } catch (_) { /* the next round retries */ }
         }));
     }
@@ -2332,7 +2446,7 @@
     function showData(d, label) {
         state.wf = d.wf;
         state.stats = d.stats;
-        state.detections = d.detections;
+        state.burstCounts = d.burstCounts;
         state.iqCaptures = d.iqCaptures;
         state.followLatest = true;
         const slider = $("avg-slider");
@@ -2352,7 +2466,7 @@
     function showNothing(name) {
         state.wf = null;
         state.stats = null;
-        state.detections = [];
+        state.burstCounts = null;
         state.iqCaptures = [];
         const c = $("avg-wf");
         const ctx = c.getContext("2d");
@@ -2367,9 +2481,8 @@
         $("avg-updated").textContent = "";
         renderPSD();
         renderBucketStats();
-        renderDetections();
         renderStatsChart();
-        renderKurtosisChart();
+        renderBurstsChart();
     }
 
     function markSensorButtons() {
@@ -2389,7 +2502,7 @@
         cur.tuning = currentTuning();
         if (state.wf) {
             cur.data = { key: rangeKey(), wf: state.wf, stats: state.stats,
-                detections: state.detections, iqCaptures: state.iqCaptures };
+                burstCounts: state.burstCounts, iqCaptures: state.iqCaptures };
         }
         // Drop the old sensor's load in flight.
         state.loadSeq++;
@@ -2451,18 +2564,35 @@
         setupSensorButtons();
         setupIqToggle();
         if (window.RFObsPlot) {
-            window.RFObsPlot.onChange(function () { renderStatsChart(); renderKurtosisChart(); });
+            window.RFObsPlot.onChange(function () { renderStatsChart(); renderBurstsChart(); });
         }
         fitCanvases();
         let resizeTimer = null;
-        window.addEventListener("resize", function () {
-            if (state.peaks.open) positionPeaksPanel();
+        const refit = function () {
             if (resizeTimer) clearTimeout(resizeTimer);
             resizeTimer = setTimeout(function () {
                 fitCanvases();
                 if (state.wf) renderAll();
             }, 150);
+        };
+        window.addEventListener("resize", function () {
+            if (state.peaks.open) positionPeaksPanel();
+            refit();
         });
+        // The charts fill their cards, so a card can change size without the
+        // window doing so (the PSD card's stats line wraps on its first
+        // render, say): refit whenever a chart's displayed size changes.
+        if (window.ResizeObserver) {
+            const ro = new ResizeObserver(function () {
+                const off = ["avg-stats-canvas", "avg-wf", "avg-psd", "avg-bursts"].some(function (id) {
+                    const c = $(id);
+                    return c.width !== Math.max(64, Math.round(c.clientWidth))
+                        || c.height !== Math.max(64, Math.round(c.clientHeight));
+                });
+                if (off) refit();
+            });
+            ["avg-stats-canvas", "avg-wf", "avg-psd", "avg-bursts"].forEach(function (id) { ro.observe($(id)); });
+        }
         // The page embeds the configs and prefs (no round trips before the
         // first data request); fetch whatever it did not carry.
         let bootData = {};

@@ -111,7 +111,5 @@ Step 5, final code: `(capture span, old span, duration_ms)`:
   detector-clock burst times against rows stamped with `chunk_time_ms`; on the
   mock those match within 5 ms for 1 of 96 bursts. Not fixed here; the page
   could place rows by `capture_time_ms` and bursts by `capture_start_ms`.
-- Stored detection times (`detections.start_time`) are the same detector
-  clock; not changed.
 - Step 2 on nano-super had only 6 matched bursts; the capture-time path has
   not been measured on real hardware yet (needs a sensor running this branch).

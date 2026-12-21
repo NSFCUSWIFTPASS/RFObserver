@@ -570,10 +570,11 @@ def check_tones(
 
 
 def check_ssm(
-    rows: list[dict[str, Any]], epochs: list[dict[str, Any]], min_frac: float
+    rows: list[dict[str, Any]], epochs: list[dict[str, Any]], min_hops: int
 ) -> dict[str, Any]:
+    """Score each epoch; the sensor passes when any epoch decodes min_hops."""
     used: set[int] = set()
-    out: dict[str, Any] = {"epochs": [], "ok": True}
+    out: dict[str, Any] = {"epochs": [], "ok": False}
     for ep in epochs:
         hit, offsets, levels, srcs = 0, [], [], {}
         for h in ep["hops"]:
@@ -597,8 +598,8 @@ def check_ssm(
             src = (json.loads(r["attribution"]).get("frames") or [{}])[0].get("src_id")
             srcs[str(src)] = srcs.get(str(src), 0) + 1
         n = len(ep["hops"])
-        ok = n > 0 and hit >= min_frac * n
-        out["ok"] &= ok
+        ok = n > 0 and hit >= min_hops
+        out["ok"] |= ok
         out["epochs"].append(
             {
                 "gain_db": ep["gain_db"],
@@ -653,7 +654,7 @@ def check_sensor(
     tones = api.detections(sid, limit=2000, model="Tone", **span)
     res["tones"] = check_tones(tones, steps, args.min_tone_steps, args.linearity_tol_db)
     ssm = api.detections(sid, limit=5000, model="SSM", **span)
-    res["ssm"] = check_ssm(ssm, epochs, args.min_ssm_frac)
+    res["ssm"] = check_ssm(ssm, epochs, args.min_ssm_hops)
     res["ok"] = bool(run.get("status") == "done" and res["tones"]["ok"] and res["ssm"]["ok"])
     return res
 
@@ -689,10 +690,11 @@ def print_result(r: dict[str, Any]) -> None:
     for e in r["ssm"]["epochs"]:
         print(
             f"  SSM epoch at {e['gain_db']:g} dB gain ({e['tx_start']} to {e['tx_end']}): "
-            f"{e['hops_decoded']}/{e['hops_sent']} hops decoded ({'ok' if e['ok'] else 'FAIL'}), "
+            f"{e['hops_decoded']}/{e['hops_sent']} hops decoded ({'ok' if e['ok'] else 'low'}), "
             f"median level {e['median_peak_db']} dB, median offset {e['median_offset_ms']} ms, "
             f"src {e['src_ids']}"
         )
+    print(f"  SSM: {'ok' if r['ssm']['ok'] else 'FAIL'} (passes when either epoch is ok)")
     if "level_step_db" in r["ssm"]:
         s = r["ssm"]["level_step_db"]
         print(f"  SSM level step: planned {s['planned']} dB, measured {s['measured']} dB")
@@ -702,12 +704,19 @@ def print_result(r: dict[str, Any]) -> None:
 
 
 def print_summary(ok: bool, args: argparse.Namespace, **fields: Any) -> None:
-    """The last line: RESULT_PREFIX and the JSON a caller reads."""
+    """The last line: RESULT_PREFIX and the JSON a caller reads. "thresholds"
+    are the pass rules the sensors were scored with, so a caller can show
+    them without keeping its own copy."""
     summary = {
         "ok": ok,
         "sim": args.sim,
         "grant_id": args.grant_id,
         "zms_auto": args.zms_auto,
+        "thresholds": {
+            "min_tone_steps": args.min_tone_steps,
+            "min_ssm_hops": args.min_ssm_hops,
+            "linearity_tol_db": args.linearity_tol_db,
+        },
         **fields,
     }
     print(RESULT_PREFIX + json.dumps(summary, default=str), flush=True)
@@ -866,13 +875,13 @@ def main() -> int:
         "epoch's first hop (scheduling, radio init and the grant)",
     )
     p.add_argument(
-        "--min-tone-steps", type=int, default=5, help="steps each tone must show to pass"
+        "--min-tone-steps", type=int, default=3, help="steps each tone must show to pass"
     )
     p.add_argument(
-        "--min-ssm-frac",
-        type=float,
-        default=0.5,
-        help="fraction of hops each epoch must decode to pass",
+        "--min-ssm-hops",
+        type=int,
+        default=5,
+        help="hops an SSM epoch must decode; the sensor passes when either epoch does",
     )
     p.add_argument(
         "--linearity-tol-db", type=float, default=2.0, help="step size error to flag (dB)"

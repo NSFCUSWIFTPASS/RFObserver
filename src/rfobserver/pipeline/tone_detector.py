@@ -1,8 +1,7 @@
 """Tone detector: finds CW tones at listed frequencies, too weak for the burst
 detector, and writes them as Tone detections. Runs apart from burst detection
 and isolation, and leaves burst rows alone (a strong tone also leaves burst
-fragments: the burst detector's floor absorbs a steady tone, and its times run
-on its own, later clock).
+fragments: the burst detector's floor absorbs a steady tone).
 
 The consumer hands every chunk's result to ``ToneDetector.on_result``. For each
 listed frequency in the tuned band, the PSD grid column holding it (and the

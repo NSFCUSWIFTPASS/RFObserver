@@ -984,11 +984,8 @@ class StreamingProcessor:
         self._annotation_task: asyncio.Task[None] | None = None
         # Newest decoded attributions, for the live overlay labels.
         self._labels: collections.deque[dict[str, Any]] = collections.deque(maxlen=50)
-        # Burst times are the detector's clock: when it evaluated, minus rows
-        # back, so they run late of capture by the burst thread's lag. Bursts
-        # also get capture-clock times (the fleet's timeline), from their
-        # stream samples and recent chunks' capture times; completed bursts'
-        # are kept by id for their attribution labels.
+        # Recent chunks' capture times, to time a burst by its stream samples.
+        # Completed bursts' spans are kept by id for their attribution labels.
         self._chunk_times = _ChunkTimes()
         self._burst_capture_ms: collections.OrderedDict[str, tuple[float, float]] = (
             collections.OrderedDict()
@@ -1410,18 +1407,37 @@ class StreamingProcessor:
     # Completed bursts whose capture-clock times are kept, for their labels.
     _BURST_CAPTURE_KEEP = 2000
 
+    def _capture_span_ms(self, b: BurstFingerprint) -> tuple[float, float] | None:
+        """A completed burst's capture-clock [start, stop) in ms, None if unknown
+        (burst thread)."""
+        if b.start_sample is None or b.stop_sample is None:
+            return None
+        rate = float(self._settings.BANDWIDTH)
+        start = self._chunk_times.time_ms(b.start_sample, rate)
+        stop = self._chunk_times.time_ms(b.stop_sample, rate, end=True)
+        if start is None or stop is None:
+            return None
+        return start, stop
+
+    def _stamp_capture_times(self, bursts: list[BurstFingerprint]) -> None:
+        """Set completed bursts' start/stop times to when the signal arrived
+        (burst thread). The detector's times include its processing delay."""
+        for b in bursts:
+            span = self._capture_span_ms(b)
+            if span is None:
+                continue
+            start, stop = span
+            b.start_time = datetime.fromtimestamp(start / 1000.0, tz=timezone.utc)
+            b.stop_time = datetime.fromtimestamp(stop / 1000.0, tz=timezone.utc)
+
     def _note_capture_times(self, bursts: list[BurstFingerprint]) -> None:
         """Remember completed bursts' capture-clock [start, stop) in ms (burst
         thread), for their attribution labels later (the loop)."""
-        rate = float(self._settings.BANDWIDTH)
         with self._burst_capture_lock:
             for b in bursts:
-                if b.start_sample is None or b.stop_sample is None:
-                    continue
-                t0 = self._chunk_times.time_ms(b.start_sample, rate)
-                t1 = self._chunk_times.time_ms(b.stop_sample, rate, end=True)
-                if t0 is not None and t1 is not None:
-                    self._burst_capture_ms[b.burst_id] = (t0, t1)
+                span = self._capture_span_ms(b)
+                if span is not None:
+                    self._burst_capture_ms[b.burst_id] = span
             while len(self._burst_capture_ms) > self._BURST_CAPTURE_KEEP:
                 self._burst_capture_ms.popitem(last=False)
 
@@ -4351,6 +4367,7 @@ class StreamingProcessor:
                 # The run in force when these bursts were made (None: routine).
                 hs_run_id = self._hs_run_id()
                 if completed_bursts:
+                    self._stamp_capture_times(completed_bursts)
                     _set_peak_snr(rolling_detector, psd_grid, completed_bursts)
                 if rolling_detector._rows_since_eval < prev_rows_since_eval:
                     last_det = rolling_detector._last_detection

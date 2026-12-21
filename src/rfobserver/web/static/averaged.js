@@ -848,9 +848,33 @@
 
     // --- canvas sizing ---
 
+    // Wide layout: the waterfall card also holds the colour bar and the time
+    // slider, so with two equal grid rows its plot is shorter than the power
+    // plot above it. Give the bottom row exactly that extra height (the CSS
+    // reads --avg-wf-extra) so the two time-aligned plots are the same height.
+    function matchWaterfallHeight() {
+        const grid = document.querySelector(".avg-grid");
+        if (!grid) return;
+        if (!window.matchMedia("(min-width: 901px)").matches) {
+            grid.style.removeProperty("--avg-wf-extra");
+            return;
+        }
+        const chrome = function (id) {
+            const c = $(id);
+            const card = c.closest(".card");
+            return card.getBoundingClientRect().height - c.getBoundingClientRect().height;
+        };
+        const extra = Math.max(0, Math.round(chrome("avg-wf") - chrome("avg-stats-canvas")));
+        const want = extra + "px";
+        if (grid.style.getPropertyValue("--avg-wf-extra") !== want) {
+            grid.style.setProperty("--avg-wf-extra", want);
+        }
+    }
+
     // Match each chart canvas's backing store to its displayed size so the
     // charts are crisp at any window width. CSS controls the display size.
     function fitCanvases() {
+        matchWaterfallHeight();
         ["avg-stats-canvas", "avg-wf", "avg-wf-overlay", "avg-psd", "avg-bursts"].forEach(function (id) {
             const c = $(id);
             const w = Math.max(64, Math.round(c.clientWidth));

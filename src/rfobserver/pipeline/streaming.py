@@ -40,6 +40,7 @@ import numpy as np
 from rfobserver.capture.buffer import CircularBuffer, GridPreBuffer, trim_grid_rows
 from rfobserver.capture.clock import CaptureClock
 from rfobserver.capture.tuning import RetuneResult, TuneInfo
+from rfobserver.pipeline.gc_timer import GcTimer
 from rfobserver.pipeline.high_sensitivity import HighSensitivity, HSError
 from rfobserver.processing import psd_cuda
 from rfobserver.processing.burst import BurstDetectionConfig
@@ -808,6 +809,7 @@ class StreamingProcessor:
         # logged at most once a second.
         self._recv_stalls = 0
         self._last_stall_log = 0.0
+        self._gc_timer = GcTimer()
         self._result_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=8)
         self._result_handoff = _LoopHandoff(self._result_queue)
         # Per-window DB writes, off the consumer loop (see _OrderedDbWriter).
@@ -2192,6 +2194,7 @@ class StreamingProcessor:
         t_modules: float,
         t_trigger: float,
         t_end: float,
+        gc_ms: float,
     ) -> None:
         """Flag a receiver iteration that risks a UHD overflow.
 
@@ -2200,7 +2203,8 @@ class StreamingProcessor:
         recv() (ring write, modules, trigger/recording, queue) takes long, or
         recv() itself returns far later than a chunk's worth of IQ, which
         means the thread was waiting for the GIL or the CPU. Either is logged
-        with the breakdown so an overflow can be tied to its cause.
+        with the breakdown so an overflow can be tied to its cause. *gc_ms* is
+        how much of the iteration Python's garbage collector was running.
         """
         chunk_ms = self._chunk_duration * 1000.0
         recv_ms = (t_recv - t_start) * 1000.0
@@ -2212,10 +2216,11 @@ class StreamingProcessor:
             return
         self._last_stall_log = t_end
         logger.warning(
-            "RECV STALL: recv=%.1fms (chunk %.1fms) work=%.1fms "
+            "RECV STALL: recv=%.1fms (chunk %.1fms) gc=%.1fms work=%.1fms "
             "[ring=%.1f modules=%.1f trigger/record=%.1f queue=%.1f] recording=%s stalls=%d",
             recv_ms,
             chunk_ms,
+            gc_ms,
             work_ms,
             (t_ring - t_recv) * 1000.0,
             (t_modules - t_ring) * 1000.0,
@@ -2436,6 +2441,7 @@ class StreamingProcessor:
             else:
                 self._finish_failed_tune(waiters, res, target, tuned)
 
+        self._gc_timer.start()
         try:
             while self._running:
                 # Reconfig tears down and re-initializes the streamer, so we
@@ -2510,6 +2516,7 @@ class StreamingProcessor:
                         except queue.Empty:
                             buf = np.zeros(self._chunk_samples, dtype=np.int32)
 
+                        gc_before = self._gc_timer.total_ms()
                         recv_time = time.monotonic()
                         n = self._receiver.recv_chunk(buf, stop=_stop_read)
                         t_recv_done = time.monotonic()
@@ -2615,7 +2622,13 @@ class StreamingProcessor:
                                     self._buf_pool.put_nowait(buf)
 
                         self._note_recv_timing(
-                            recv_time, t_recv_done, t_ring, t_modules, t_trigger, time.monotonic()
+                            recv_time,
+                            t_recv_done,
+                            t_ring,
+                            t_modules,
+                            t_trigger,
+                            time.monotonic(),
+                            self._gc_timer.total_ms() - gc_before,
                         )
                         recv_count += 1
                         if recv_count % 50 == 0:
@@ -2638,6 +2651,7 @@ class StreamingProcessor:
         except Exception:
             logger.exception("Receiver loop crashed")
         finally:
+            self._gc_timer.stop()
             # A wedged USB link can make either stop raise; the waiters below
             # must still be answered and the dispatch thread still signalled.
             try:

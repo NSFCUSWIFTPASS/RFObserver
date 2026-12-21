@@ -704,12 +704,19 @@ def print_result(r: dict[str, Any]) -> None:
 
 
 def print_summary(ok: bool, args: argparse.Namespace, **fields: Any) -> None:
-    """The last line: RESULT_PREFIX and the JSON a caller reads."""
+    """The last line: RESULT_PREFIX and the JSON a caller reads. "thresholds"
+    are the pass rules the sensors were scored with, so a caller can show
+    them without keeping its own copy."""
     summary = {
         "ok": ok,
         "sim": args.sim,
         "grant_id": args.grant_id,
         "zms_auto": args.zms_auto,
+        "thresholds": {
+            "min_tone_steps": args.min_tone_steps,
+            "min_ssm_hops": args.min_ssm_hops,
+            "linearity_tol_db": args.linearity_tol_db,
+        },
         **fields,
     }
     print(RESULT_PREFIX + json.dumps(summary, default=str), flush=True)

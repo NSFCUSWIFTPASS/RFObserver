@@ -809,6 +809,8 @@ class StreamingProcessor:
         self._burst_grids_in = 0
         self._burst_grids_done = 0
         self._dropped_chunks = 0
+        # What ended the receiver thread, if it failed; run() raises it.
+        self._receiver_error: Exception | None = None
         # Receiver-thread stalls (see _note_recv_timing): counted always,
         # logged at most once a second.
         self._recv_stalls = 0
@@ -2652,8 +2654,9 @@ class StreamingProcessor:
                                 self._recv_stalls,
                             )
 
-        except Exception:
+        except Exception as exc:
             logger.exception("Receiver loop crashed")
+            self._receiver_error = exc
         finally:
             self._gc_timer.stop()
             # A wedged USB link can make either stop raise; the waiters below
@@ -4550,6 +4553,9 @@ class StreamingProcessor:
                 # last result), or with nothing pending drop the window a close
                 # opened, so the next one starts when results resume.
                 await flush_pending()
+                if self._receiver_error is not None:
+                    # The supervisor restarts the pipeline with a new receiver.
+                    raise RuntimeError("reading the radio failed") from self._receiver_error
                 continue
 
             await self._drain_burst_results()

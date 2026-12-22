@@ -189,7 +189,7 @@ class SyntheticBurstReceiver(MockReceiver):
 
     Paces ``recv_chunk`` at ``pacing_factor`` × realtime (default 4) so the
     streaming dispatch keeps up — full-speed playback overruns
-    ``_chunk_queue`` (maxsize=4) and drops most chunks, which makes
+    ``_chunk_queue`` and drops most chunks, which makes
     detection flaky. After the buffer is exhausted, ``recv_chunk`` fills
     with low-amplitude noise (not zeros — all-zero IQ trips
     ``calculate_iq_statistics`` on log10(0)) and sets ``exhausted`` so

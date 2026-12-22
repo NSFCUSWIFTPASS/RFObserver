@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from rfobserver.pipeline.streaming import _STOP
+from rfobserver.pipeline.streaming import _CHUNK_QUEUE_LEN, _STOP
 from tests.unit.test_recording_gaps import _proc
 
 if TYPE_CHECKING:
@@ -58,3 +58,29 @@ def test_finished_chunk_is_handled_without_waiting_for_the_next(tmp_path: Path) 
         proc._running = False
         proc._chunk_queue.put(_STOP)
         t.join(5.0)
+
+
+def test_chunks_that_arrive_all_at_once_are_all_processed(tmp_path: Path) -> None:
+    proc = _proc(tmp_path)
+    proc._running = True
+    handled: list[int] = []
+
+    def slow_process(sc16_buf, recv_time, chunk_start, *rest):  # type: ignore[no-untyped-def]
+        time.sleep(0.01)
+        return chunk_start
+
+    proc._process_one_chunk = slow_process  # type: ignore[method-assign]
+    proc._handle_chunk_result = handled.append  # type: ignore[method-assign]
+
+    for i in range(_CHUNK_QUEUE_LEN):
+        proc._chunk_queue.put_nowait((np.zeros(16, dtype=np.int32), 0.0, i, None, 915_000_000))
+    t = threading.Thread(target=proc._dispatch_loop, daemon=True)
+    t.start()
+    deadline = time.monotonic() + 5.0
+    while len(handled) < _CHUNK_QUEUE_LEN and time.monotonic() < deadline:
+        time.sleep(0.01)
+    proc._running = False
+    proc._chunk_queue.put(_STOP)
+    t.join(5.0)
+    assert handled == list(range(_CHUNK_QUEUE_LEN))
+    assert proc._dropped_chunks == 0

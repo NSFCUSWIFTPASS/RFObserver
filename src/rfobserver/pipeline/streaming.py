@@ -102,6 +102,10 @@ _STOP = object()
 # overflow_events keep counting past it (gaps_truncated says so).
 _MAX_RECORDED_GAPS = 1000
 
+# Chunks waiting for a PSD worker. After a pause they arrive all at once, up to
+# what the receiver process holds (capture/process_receiver.py RING_SEC, 13 chunks).
+_CHUNK_QUEUE_LEN = 16
+
 # Receiver-iteration thresholds for a "RECV STALL" log line: the thread's own
 # work after recv(), and recv() running longer than one chunk of IQ by this
 # much (GIL or CPU wait). Both well inside UHD's ~160 ms receive buffer, so a
@@ -797,7 +801,7 @@ class StreamingProcessor:
         self._capture_clock = CaptureClock()
 
         # Inter-thread queues (these survive reconfiguration)
-        self._chunk_queue: queue.Queue[Any] = queue.Queue(maxsize=4)
+        self._chunk_queue: queue.Queue[Any] = queue.Queue(maxsize=_CHUNK_QUEUE_LEN)
         self._burst_queue: queue.Queue[Any] = queue.Queue(maxsize=16)
         # Grids handed to the burst thread and grids it has finished with
         # (fed, and any completed bursts submitted): lets an offline replay
@@ -4056,14 +4060,9 @@ class StreamingProcessor:
                 sc16_buf, recv_time, chunk_start, capture_time, center_freq = item
                 capture_num += 1
 
-                # Too many in flight: drop (live) or, in lossless mode, block on
-                # the oldest future so this chunk still gets processed.
+                # Too many in flight: wait for the oldest. Chunks queue up
+                # meanwhile, and the receiver thread drops them once it is full.
                 if len(pending_futures) >= max_inflight:
-                    if self._drop_on_overflow:
-                        self._dropped_chunks += 1
-                        with contextlib.suppress(queue.Full):
-                            self._buf_pool.put_nowait(sc16_buf)
-                        continue
                     f = pending_futures.pop(0)
                     try:
                         self._handle_chunk_result(f.result())

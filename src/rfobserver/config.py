@@ -367,6 +367,9 @@ class AppSettings(BaseSettings):
     # capture/rtlsdr_receiver.py; BANDWIDTH 0.9-3.2 MS/s, 2.4 is reliable).
     # MOCK_RECEIVER overrides both.
     RECEIVER: Literal["uhd", "rtlsdr"] = "uhd"
+    # Read the USRP in its own process, so a busy pipeline loses no samples
+    # (capture/process_receiver.py). Sweeps always read it in this one.
+    RECEIVER_PROCESS: bool = True
     RTLSDR_DEVICE_INDEX: int = 0
     RTLSDR_PPM: int = 0  # tuner frequency correction, parts per million
 

@@ -184,6 +184,12 @@ async def _guard_fleet(child: Any) -> None:
         logger.exception("Fleet supervisor ended with an error; the sensor keeps running")
 
 
+def _uses_streaming(settings: AppSettings) -> bool:
+    """Streaming for single-freq / trigger, batch for sweeps."""
+    is_sweep = settings.FREQUENCY_STEP > 0 and settings.FREQUENCY_END > settings.FREQUENCY_START
+    return settings.TRIGGER_ENABLED or not is_sweep
+
+
 async def run(settings: AppSettings) -> int:
     """Start the full sensor pipeline.
 
@@ -334,13 +340,14 @@ async def run(settings: AppSettings) -> int:
             )
         from rfobserver.capture.receiver import Receiver
 
+        if settings.RECEIVER_PROCESS and _uses_streaming(settings):
+            from rfobserver.capture.process_receiver import ProcessReceiver
+
+            return ProcessReceiver(Receiver, receiver_config)
         return Receiver(receiver_config)
 
     def build_processor(receiver: IReceiver, *, replay_mode: bool = False) -> Any:
-        # streaming for single-freq / trigger, batch for sweeps
-        is_sweep = settings.FREQUENCY_STEP > 0 and settings.FREQUENCY_END > settings.FREQUENCY_START
-        use_streaming = settings.TRIGGER_ENABLED or not is_sweep
-        if use_streaming:
+        if _uses_streaming(settings):
             from rfobserver.modules.manager import ModuleManager
             from rfobserver.pipeline.streaming import StreamingProcessor
 
